@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,6 +12,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import sovereign_cli  # noqa: E402
+
+
+def test_default_universe_uses_historical_first_period(tmp_path, monkeypatch):
+    database = tmp_path / "history.db"
+    with sqlite3.connect(database) as conn:
+        conn.execute("CREATE TABLE fundamentals_pit(symbol TEXT, as_of_date TEXT, score REAL)")
+        conn.executemany("INSERT INTO fundamentals_pit VALUES (?, ?, ?)", [
+            ("AAA.NS", "2024-01-02", 90),
+            ("BBB.NS", "2024-01-02", 80),
+            ("LATER.NS", "2024-03-01", 100),
+            ("BBB.NS", "2024-03-01", 99),
+        ])
+    monkeypatch.setattr(sovereign_cli, "get_connection", lambda: sqlite3.connect(database))
+    args = SimpleNamespace(universe_size=1, rebalance="monthly")
+    assert sovereign_cli._load_walk_forward_symbols(args) == ["AAA.NS"]
 
 
 def _sample_result():

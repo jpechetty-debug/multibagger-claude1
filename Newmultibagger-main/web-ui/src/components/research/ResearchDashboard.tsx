@@ -10,12 +10,15 @@ import { api } from '../../lib/api';
 
 const ResearchDashboard: React.FC = () => {
   const [activeTab, setActiveTab] = useState<'Thesis' | 'Journal' | 'Memos' | 'Knowledge' | 'Reviews'>('Thesis');
+  const [trustError, setTrustError] = useState(false);
   const [trustScore, setTrustScore] = useState<{ trust_score: number; grade: string; passed: boolean } | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
     api.getTrustScore()
-      .then(data => setTrustScore(data))
-      .catch(console.error);
+      .then(data => { if (!cancelled) setTrustScore(data); })
+      .catch(() => { if (!cancelled) setTrustError(true); });
+    return () => { cancelled = true; };
   }, []);
 
   return (
@@ -44,7 +47,7 @@ const ResearchDashboard: React.FC = () => {
               </div>
             </div>
           ) : (
-            <div className="text-xs text-slate-500 animate-pulse">Loading...</div>
+            <div role="status" className="text-xs text-slate-400">{trustError ? 'Trust score unavailable' : 'Loading…'}</div>
           )}
           {trustScore && (
             <div className="mt-2 text-xs text-slate-400">

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import ast
+import sys
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -73,7 +74,7 @@ def test_train_hybrid_model_saves_walk_forward_report(monkeypatch, tmp_path):
     monkeypatch.setattr(
         ml_score,
         "walk_forward_validate",
-        lambda _data: {"status": "SKIPPED", "reason": "test"},
+        lambda _data: {"status": "OK", "folds": 2, "reason": "test"},
     )
     monkeypatch.setattr(ml_score, "_save_walk_forward_report", reports.append)
     monkeypatch.setattr(ml_score, "_make_xgb_regressor", _Model)
@@ -86,8 +87,15 @@ def test_train_hybrid_model_saves_walk_forward_report(monkeypatch, tmp_path):
 
     assert ml_score.train_hybrid_model() is True
     assert reports == [{
-        "status": "SKIPPED",
+        "status": "OK",
+        "folds": 2,
         "reason": "test",
+        "source_rows": len(frame),
+        "eligible_snapshots": len(frame),
+        "labeled_rows": len(frame),
+        "horizon_months": ml_score.TARGET_HORIZON_MONTHS,
+        "model_promoted": True,
+        "is_bootstrap": False,
         "shap_dominance": {
             "checked": True,
             "passes_threshold": True,
@@ -96,6 +104,69 @@ def test_train_hybrid_model_saves_walk_forward_report(monkeypatch, tmp_path):
             "threshold": ml_score.SHAP_DOMINANCE_THRESHOLD,
         },
     }]
+
+
+def test_training_defers_promotion_when_walk_forward_is_skipped(monkeypatch, tmp_path):
+    frame = _training_frame()
+    reports = []
+    model_path = tmp_path / "model.pkl"
+    model_path.write_bytes(b"existing")
+    monkeypatch.setattr("modules.target_engineering.load_pit_with_features", lambda: frame)
+    monkeypatch.setattr(ml_score, "_build_training_frame", lambda _raw: frame)
+    monkeypatch.setattr("modules.holdout.split_holdout", lambda data: (data, pd.DataFrame()))
+    monkeypatch.setattr(ml_score, "walk_forward_validate", lambda _data: {"status": "SKIPPED", "reason": "no folds"})
+    monkeypatch.setattr(ml_score, "load_walk_forward_report", lambda: {"is_bootstrap": True})
+    monkeypatch.setattr(ml_score, "_save_walk_forward_report", reports.append)
+    monkeypatch.setattr(ml_score, "MODEL_PATH", str(model_path))
+    assert ml_score.train_hybrid_model() is False
+    assert model_path.read_bytes() == b"existing"
+    assert reports[0]["model_promoted"] is False
+    assert reports[0]["is_bootstrap"] is True
+
+
+@pytest.mark.parametrize("mature_label", [False, True])
+def test_validation_cli_rebuilds_artifacts_without_model_promotion(monkeypatch, tmp_path, mature_label):
+    import polars as pl
+    from scripts import train_hybrid_model
+    from modules.scoring import walk_forward
+
+    raw = _training_frame(1).drop(columns=["forward_return"])
+    raw["symbol"] = ["AAA.NS"]
+    raw["as_of_date"] = pd.to_datetime(["2025-01-01"])
+    raw["snapshot_date"] = raw["as_of_date"]
+    raw["pit_price"] = 100.0
+    raw.attrs["source_rows"] = 2
+    quotes = [("AAA.NS", "2025-01-02", 100.0)]
+    if mature_label:
+        quotes.append(("AAA.NS", "2025-04-02", 112.0))
+    prices = pd.DataFrame(quotes, columns=["symbol", "date", "close"])
+    prices["date"] = pd.to_datetime(prices["date"])
+    dataset_dir = tmp_path / "dataset"
+    report_path = tmp_path / "walk_forward.json"
+    model = tmp_path / "existing.pkl"
+    model.write_bytes(b"original model")
+    monkeypatch.setattr(train_hybrid_model, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(walk_forward, "WALK_FORWARD_REPORT_PATH", str(report_path))
+    monkeypatch.setattr(ml_score, "MODEL_PATH", str(model))
+    monkeypatch.setattr("modules.target_engineering.load_pit_with_features", lambda: raw)
+    monkeypatch.setattr("modules.data_layer.price_history.load_closes", lambda: prices)
+    monkeypatch.setattr(sys, "argv", ["train_hybrid_model.py", "--validate", "--dataset-dir", str(dataset_dir)])
+
+    with pytest.raises(SystemExit) as exited:
+        train_hybrid_model.main()
+    assert exited.value.code == 0
+    features = pl.read_parquet(dataset_dir / "verified_features.parquet")
+    labels = pl.read_parquet(dataset_dir / "labeled_returns.parquet")
+    assert features.height == 1 and features.schema["symbol"] == pl.String
+    assert labels.height == int(mature_label) and labels.schema["symbol"] == pl.String
+    assert "label_end_date" in labels.columns
+    if mature_label:
+        assert labels["forward_return"][0] == pytest.approx(0.12)
+    report = json.loads((dataset_dir / "walk_forward.json").read_text(encoding="utf-8"))
+    assert report == json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["status"] == "SKIPPED" and report["model_promoted"] is False
+    assert report["labeled_rows"] == int(mature_label)
+    assert model.read_bytes() == b"original model"
 
 
 def test_bootstrap_writes_shap_cache(monkeypatch, tmp_path):

@@ -54,6 +54,12 @@ def _calculate_tiebreak_epsilon(symbol: str) -> float:
 def _request_stale_refresh(symbol: str) -> None:
     """Best-effort task dispatch kept outside the core scoring calculation."""
     try:
+        from worker.task_bus import get_mode
+
+        # Local scanning already fetches the source data. Do not contact a
+        # broker from the scoring engine when the local task bus is selected.
+        if get_mode() != "celery":
+            return
         from worker.tasks import refresh_stale_data
 
         refresh_stale_data.apply_async(

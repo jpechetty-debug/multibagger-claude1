@@ -20,9 +20,13 @@ applies. Regular dividends don't change ``PrvsClsgPric`` and are not adjusted.
 
 from __future__ import annotations
 
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from functools import lru_cache
+from io import StringIO
+from math import isfinite
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -66,10 +70,11 @@ def _today_ist() -> date:
     return datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
 
-def _trading_days(start: date, end: date) -> list[date]:
+@lru_cache(maxsize=32)
+def _trading_days(start: date, end: date) -> tuple[date, ...]:
     from modules.data_layer.data_utils import get_valid_trading_days
 
-    return list(get_valid_trading_days(start.isoformat(), end.isoformat()))
+    return tuple(get_valid_trading_days(start.isoformat(), end.isoformat()))
 
 
 def _day_file(d: date) -> Path:
@@ -78,6 +83,17 @@ def _day_file(d: date) -> Path:
 
 def _missing_marker(d: date) -> Path:
     return HISTORY_DIR / f"eq_{d:%Y%m%d}.missing"
+
+
+@lru_cache(maxsize=1)
+def _listing_dates() -> dict:
+    """Use the project's listing-date register to recognise legitimate short histories."""
+    path = _PROJECT_ROOT / "data" / "nse_listing_dates.csv"
+    if not path.is_file():
+        return {}
+    frame = pd.read_csv(path, usecols=["Symbol", "Listing_Date"])
+    frame["Listing_Date"] = pd.to_datetime(frame["Listing_Date"], errors="coerce")
+    return frame.dropna(subset=["Listing_Date"]).set_index("Symbol")["Listing_Date"].to_dict()
 
 
 def _slim(df: pd.DataFrame) -> pd.DataFrame:
@@ -102,7 +118,14 @@ def _download_day(session, d: date) -> str:
     if resp.status_code != 200:
         return f"error: HTTP {resp.status_code}"
     try:
-        _slim(_parse_bhavcopy_zip(resp.content)).to_csv(_day_file(d), index=False)
+        # Readers only see a complete session file, even during concurrent scans.
+        with tempfile.NamedTemporaryFile(dir=HISTORY_DIR, suffix=".tmp", delete=False) as handle:
+            temporary = Path(handle.name)
+        try:
+            _slim(_parse_bhavcopy_zip(resp.content)).to_csv(temporary, index=False)
+            temporary.replace(_day_file(d))
+        finally:
+            temporary.unlink(missing_ok=True)
     except Exception as exc:
         return f"error: parse {exc}"
     return "ok"
@@ -226,14 +249,58 @@ def get_history(symbol: str, period: str = "1y") -> pd.DataFrame:
 
     days = PERIOD_DAYS.get(period, 366)
     start = pd.Timestamp(today - timedelta(days=days))
+    clean = symbol.upper().removesuffix(".NS")
+    listing_date = _listing_dates().get(clean)
+    if listing_date is not None and start < listing_date <= pd.Timestamp(today):
+        start = listing_date
     if panel["Date"].min() > start + pd.Timedelta(days=10):
         return pd.DataFrame()  # cache doesn't cover the requested window
 
-    clean = symbol.upper().removesuffix(".NS")
     rows = panel[panel["symbol"] == clean].set_index("Date").sort_index()
     if rows.empty:
+        return pd.DataFrame()
+    # Check the individual equity, since a market-wide fresh cache may contain
+    # a suspended stock or one with incomplete trading sessions.
+    if rows.index[-1].date() != last_cached or rows.index[-1].date() > today:
+        return pd.DataFrame()
+    sessions = pd.Index(panel.loc[panel["Date"] >= start, "Date"].unique()).sort_values()
+    expected = [day for day in _trading_days(start.date(), last_cached) if not _missing_marker(day).exists()]
+    if expected and len(sessions) < 0.9 * len(expected):
+        return pd.DataFrame()
+    if len(sessions) and len(rows.loc[rows.index >= start]) < 0.9 * len(sessions):
+        return pd.DataFrame()
+    if len(sessions) >= 10 and not sessions[-10:].isin(rows.index).all():
         return pd.DataFrame()
     adjusted = _back_adjust(rows, _gap_dates)
     out = adjusted.loc[adjusted.index >= start, ["Open", "High", "Low", "Close", "Volume"]]
     out.attrs["source"] = "nse_bhavcopy"
     return out
+
+
+def nifty_close(day: date) -> float | None:
+    """Read the official Nifty 50 close for the exact stock trading date."""
+    from modules.data_layer.data_service import PersistentCache
+    from curl_cffi import requests
+
+    cache = PersistentCache()
+    key = f"nse_nifty_close_v1_{day.isoformat()}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached.get("close")
+    try:
+        response = requests.get(
+            f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{day:%d%m%Y}.csv",
+            headers=_NSE_HEADERS, impersonate="chrome", timeout=10,
+        )
+        response.raise_for_status()
+        frame = pd.read_csv(StringIO(response.text))
+        rows = frame.loc[(frame["Index Name"].str.strip() == "Nifty 50")
+                         & (frame["Index Date"].str.strip() == day.strftime("%d-%m-%Y"))]
+        if len(rows) == 1:
+            close = float(rows["Closing Index Value"].iloc[0])
+            if isfinite(close) and close > 0:
+                cache.set(key, {"close": close})
+                return close
+    except Exception as exc:
+        logger.warning(f"Nifty archive unavailable for {day}: {exc}")
+    return None

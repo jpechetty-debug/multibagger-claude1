@@ -169,18 +169,20 @@ The `sovereign_cli.py` is the unified command center for operational research:
 
 ## 🧪 Testing & Verification
 
-Sovereign maintains an exhaustive test suite with **100% pass rate** (~500+ tests) covering financial math, ML stability, data correctness, and API contracts:
+Sovereign's regression suite covers financial math, ML stability, data correctness, worker jobs and API contracts. Run the backend tests in an isolated application copy:
 
 ```powershell
-# Run the entire test suite
-python -m pytest --tb=short -q
+# Complete offline suite, including local integration tests
+python scripts/run_regressions.py
 
-# Run specific domain test suites
-python -m pytest tests/test_scoring_engine.py -v
-python -m pytest tests/test_hybrid_scoring_walk_forward.py -v
-python -m pytest tests/test_dupont_decomposition.py -v
-python -m pytest tests/test_phase67_pit.py -v
-python -m pytest tests/test_task_bus.py -v
+# Run targeted regressions
+python scripts/run_regressions.py tests/test_snapshot_integrity.py tests/test_portfolio_backtest.py
+python scripts/run_regressions.py tests/test_scan_infrastructure.py tests/test_dashboard_freshness.py
+python scripts/run_regressions.py tests/test_forward_return_targets.py tests/test_hybrid_scoring_walk_forward.py
+
+# Frontend checks from web-ui
+npm test
+npm run build
 ```
 
 ---

@@ -28,6 +28,7 @@ import os
 import yfinance as yf
 
 from backtest.liquidity_filter import LiquidityFilter
+from backtest.pit_history import prepare_pit_history
 from backtest.survivorship_adjusted_loader import SurvivorshipAdjustedLoader
 from config import (
     TC_ADV_FRAC_LARGE,
@@ -42,6 +43,7 @@ from config import (
     TC_STT_SELL,
 )
 from core.observability.logger import get_logger
+from modules.symbol_utils import canonical_symbol
 
 _log = get_logger("backtest.backtest_engine")
 RF_ANNUAL = float(os.getenv("RISK_FREE_RATE_ANNUAL", "0.065"))
@@ -66,12 +68,7 @@ logger = logging.getLogger(__name__)
 
 
 def _canonical_symbol(symbol: str) -> str:
-    text = str(symbol).strip().upper()
-    if not text:
-        return ""
-    if text.endswith((".NS", ".BO")):
-        return text
-    return f"{text}.NS"
+    return canonical_symbol(symbol) if isinstance(symbol, str) and symbol.strip() else ""
 
 
 def _annualized_return_pct(period_returns: pd.Series, periods_per_year: int = 12) -> float:
@@ -84,22 +81,26 @@ def _annualized_return_pct(period_returns: pd.Series, periods_per_year: int = 12
     return (total_return ** (periods_per_year / len(returns)) - 1) * 100  # type: ignore
 
 
-def benchmark_metrics(strategy_returns: pd.Series, benchmark_returns: pd.Series) -> dict:
+def benchmark_metrics(
+    strategy_returns: pd.Series, benchmark_returns: pd.Series, periods_per_year: int = 12,
+) -> dict:
     """
     Compare strategy returns against the benchmark on matching periods.
 
     Returns percentage fields for CAGR, monthly alpha, tracking error, and a
-    unitless beta/information ratio. Empty or non-overlapping benchmark data is
-    explicit in `benchmark_status` so consumers do not mistake zeros for truth.
+    unitless beta/information ratio. Compare only periods observed by both
+    series and annualize using the actual rebalance frequency.
     """
-    if benchmark_returns is None or benchmark_returns.empty:
+    if benchmark_returns is None or benchmark_returns.dropna().empty:
         return {
-            "benchmark_cagr": 0.0,
-            "alpha_cagr": 0.0,
-            "alpha_monthly": 0.0,
-            "beta": 0.0,
-            "tracking_error": 0.0,
-            "information_ratio": 0.0,
+            "benchmark_cagr": None,
+            "alpha_cagr": None,
+            "alpha_monthly": None,
+            "alpha_period": None,
+            "beta": None,
+            "tracking_error": None,
+            "information_ratio": None,
+            "benchmark_matched_periods": 0,
             "benchmark_status": "NO_DATA",
         }
 
@@ -111,20 +112,22 @@ def benchmark_metrics(strategy_returns: pd.Series, benchmark_returns: pd.Series)
     ).dropna()
     if aligned.empty:
         return {
-            "benchmark_cagr": 0.0,
-            "alpha_cagr": 0.0,
-            "alpha_monthly": 0.0,
-            "beta": 0.0,
-            "tracking_error": 0.0,
-            "information_ratio": 0.0,
+            "benchmark_cagr": None,
+            "alpha_cagr": None,
+            "alpha_monthly": None,
+            "alpha_period": None,
+            "beta": None,
+            "tracking_error": None,
+            "information_ratio": None,
+            "benchmark_matched_periods": 0,
             "benchmark_status": "NO_OVERLAP",
         }
 
-    strategy_cagr = _annualized_return_pct(aligned["strategy"])
-    benchmark_cagr = _annualized_return_pct(aligned["benchmark"])
-    alpha_monthly = float(aligned["strategy"].mean() - aligned["benchmark"].mean())
+    strategy_cagr = _annualized_return_pct(aligned["strategy"], periods_per_year)
+    benchmark_cagr = _annualized_return_pct(aligned["benchmark"], periods_per_year)
+    alpha_period = float(aligned["strategy"].mean() - aligned["benchmark"].mean())
     excess_returns = aligned["strategy"] - aligned["benchmark"]
-    tracking_error_decimal = float(excess_returns.std(ddof=1) * np.sqrt(12)) if len(aligned) > 1 else 0.0
+    tracking_error_decimal = float(excess_returns.std(ddof=1) * np.sqrt(periods_per_year)) if len(aligned) > 1 else 0.0
 
     benchmark_var = float(aligned["benchmark"].var(ddof=1)) if len(aligned) > 1 else 0.0
     if benchmark_var > 0:
@@ -132,16 +135,18 @@ def benchmark_metrics(strategy_returns: pd.Series, benchmark_returns: pd.Series)
     else:
         beta = 0.0
 
-    information_ratio = (alpha_monthly * 12 / tracking_error_decimal) if tracking_error_decimal > 0 else 0.0
+    information_ratio = (alpha_period * periods_per_year / tracking_error_decimal) if tracking_error_decimal > 0 else 0.0
 
     return {
         "benchmark_cagr": benchmark_cagr,
         "alpha_cagr": strategy_cagr - benchmark_cagr,
-        "alpha_monthly": alpha_monthly * 100,
+        "alpha_monthly": alpha_period * periods_per_year / 12 * 100,
+        "alpha_period": alpha_period * 100,
         "beta": beta,
         "tracking_error": tracking_error_decimal * 100,
         "information_ratio": information_ratio,
-        "benchmark_status": "OK",
+        "benchmark_matched_periods": len(aligned),
+        "benchmark_status": "OK" if len(aligned) == strategy_returns.dropna().size else "PARTIAL",
     }
 
 
@@ -388,8 +393,6 @@ def _extract_close_series(df: pd.DataFrame, symbol: str, *, single_symbol: bool 
                 return pd.to_numeric(candidate["Close"], errors="coerce")
     elif single_symbol and "Close" in df.columns:
         return pd.to_numeric(df["Close"], errors="coerce")
-    elif "Close" in df:
-        return pd.to_numeric(df["Close"], errors="coerce")
     return pd.Series(dtype=float)
 
 
@@ -414,8 +417,6 @@ def _extract_volume_series(df: pd.DataFrame, symbol: str, *, single_symbol: bool
                 return pd.to_numeric(candidate["Volume"], errors="coerce")
     elif single_symbol and "Volume" in df.columns:
         return pd.to_numeric(df["Volume"], errors="coerce")
-    elif "Volume" in df:
-        return pd.to_numeric(df["Volume"], errors="coerce")
     return pd.Series(dtype=float)
 
 
@@ -431,11 +432,37 @@ def _normalise_rebalance_frequency(rebalance_frequency: str) -> str:
 def _forward_period_returns(prices: pd.DataFrame | pd.Series, frequency: str):
     if prices is None or prices.empty:
         return pd.Series(dtype=float) if isinstance(prices, pd.Series) else pd.DataFrame()
-    period_prices = prices.sort_index().groupby(prices.sort_index().index.to_period(frequency)).last()
-    # Forward label semantics: period T score maps to period T+1 return.
-    # shift(-1) intentionally leaves the latest period unlabeled, and dropna
-    # removes that row so the backtest never scores a period with no future return.
-    return period_prices.pct_change().shift(-1).dropna(how="all")
+    # Select one common market session per period. groupby.last() takes the
+    # last non-null value for *each* ticker, silently using different dates.
+    ordered = prices.sort_index()
+    ordered = ordered.where(np.isfinite(ordered) & (ordered > 0))
+    period_prices = ordered.groupby(ordered.index.to_period(frequency)).tail(1)
+    period_prices.index = period_prices.index.to_period(frequency)
+    periods = pd.period_range(period_prices.index.min(), period_prices.index.max(), freq=frequency)
+    # A current/unfinished month or quarter cannot be an exit. A missing
+    # last market session is also incomplete, even in an older period.
+    session_dates = pd.Series(ordered.index, index=ordered.index.to_period(frequency)).groupby(level=0).max()
+    if session_dates.dt.tz is not None:
+        session_dates = session_dates.dt.tz_localize(None)
+    last_sessions = session_dates.reindex(periods)
+    completed = (periods.end_time.normalize() <= pd.Timestamp.today().normalize() - pd.Timedelta(days=1))
+    near_close = (periods.end_time.normalize() - pd.DatetimeIndex(last_sessions)).days <= 7
+    period_prices = period_prices.reindex(periods)
+    period_prices = period_prices.where(pd.Series(completed & near_close, index=periods), axis=0)
+    # Entries and exits require complete consecutive periods.
+    forward = period_prices.shift(-1) / period_prices - 1
+    return forward.iloc[:-1]
+
+
+def _rebalance_periods(availability: pd.Series, sessions: pd.DatetimeIndex, frequency: str) -> pd.Series:
+    """Signals must be available before the period's actual closing session."""
+    if sessions.tz is not None:
+        sessions = sessions.tz_localize(None)
+    last_sessions = pd.Series(sessions, index=sessions.to_period(frequency)).groupby(level=0).max()
+    periods = availability.dt.to_period(frequency)
+    closing_days = periods.map(last_sessions)
+    late = closing_days.notna() & (availability.dt.normalize() >= closing_days.dt.normalize())
+    return periods.where(~late, periods + 1)
 
 
 def _portfolio_turnover(previous_symbols: set[str], current_symbols: set[str]) -> float:
@@ -575,16 +602,12 @@ class VectorBTEngine:
                 return {"status": "NO_SYMBOLS", "folds": 0}
 
             feature_cols = _walk_forward_feature_columns()
-            columns = ["symbol", "as_of_date", *feature_cols]
             try:
                 from sqlalchemy import text
 
                 from db.db_core import get_db_connection
                 seq_placeholders = ", ".join([f":s{idx}" for idx in range(len(clean_symbols))])
-                query = "SELECT {cols} FROM fundamentals_pit WHERE symbol IN ({seq})".format(
-                    cols=", ".join(columns),
-                    seq=seq_placeholders,
-                )
+                query = f"SELECT * FROM fundamentals_pit WHERE symbol IN ({seq_placeholders})"
                 params = {f"s{idx}": s for idx, s in enumerate(clean_symbols)}
                 with get_db_connection() as conn:
                     pit_df = pd.read_sql_query(text(query), conn, params=params)
@@ -652,22 +675,22 @@ class VectorBTEngine:
             if not close_prices:
                 return {"status": "INSUFFICIENT_PRICE_DATA", "folds": 0}
 
-            price_matrix = pd.DataFrame(close_prices).sort_index()
-            volume_matrix = pd.DataFrame(volume_prices).sort_index()
-            period_returns = _forward_period_returns(price_matrix, frequency)
-            if period_returns.empty:
-                return {"status": "NO_FORWARD_RETURNS", "folds": 0}
-
             benchmark_close = (
                 _extract_close_series(raw_prices, self.benchmark_symbol, single_symbol=False).dropna()
                 if self.benchmark_symbol
                 else pd.Series(dtype=float)
             )
-            benchmark_returns = _forward_period_returns(benchmark_close, frequency)
+            price_matrix = pd.DataFrame(close_prices).sort_index()
+            if not benchmark_close.empty:
+                price_matrix = price_matrix.reindex(price_matrix.index.union(benchmark_close.index).sort_values())
+            volume_matrix = pd.DataFrame(volume_prices).reindex(price_matrix.index)
+            period_returns = _forward_period_returns(price_matrix, frequency)
+            if period_returns.empty:
+                return {"status": "NO_FORWARD_RETURNS", "folds": 0}
+            benchmark_returns = _forward_period_returns(benchmark_close.reindex(price_matrix.index), frequency)
 
-            pit_df = pit_df.copy()
+            pit_df = prepare_pit_history(pit_df)
             pit_df["symbol"] = pit_df["symbol"].map(_canonical_symbol)
-            pit_df["as_of_date"] = pd.to_datetime(pit_df["as_of_date"], errors="coerce")
             pit_df = pit_df.dropna(subset=["symbol", "as_of_date"])
             if pit_df.empty:
                 return {"status": "NO_VALID_PIT_DATES", "folds": 0}
@@ -679,7 +702,7 @@ class VectorBTEngine:
                     [np.inf, -np.inf], np.nan
                 )
 
-            pit_df["period"] = pit_df["as_of_date"].dt.to_period(frequency)
+            pit_df["period"] = _rebalance_periods(pit_df["as_of_date"], price_matrix.index, frequency)
             pit_df = (
                 pit_df.sort_values("as_of_date")
                 .groupby(["period", "symbol"], as_index=False)
@@ -698,7 +721,7 @@ class VectorBTEngine:
             if labeled.empty:
                 return {"status": "NO_LABELED_RETURNS", "folds": 0}
 
-            periods = sorted(labeled["period"].dropna().unique())
+            periods = sorted(set(pit_df["period"].dropna()) & set(period_returns.index))
             if len(periods) <= min_train_periods:
                 return {
                     "status": "INSUFFICIENT_HISTORY",
@@ -713,15 +736,23 @@ class VectorBTEngine:
             turnovers = {}
             holdings_counts = {}
             folds = []
+            incomplete_folds = []
 
             for test_period in periods[int(min_train_periods):]:
-                train_df = labeled[labeled["period"] < test_period]
-                test_df = labeled[labeled["period"] == test_period].copy()
+                # A forward label for T uses the closing price at T+1.
+                # Purge labels ending on the test execution session.
+                train_df = labeled[(labeled["period"] + 1) < test_period]
+                # Ranking cannot depend on whether the stock eventually has
+                # an exit quote. Check realized coverage only after selection.
+                test_df = pit_df[pit_df["period"] == test_period].copy()
                 if train_df.empty or test_df.empty:
                     continue
 
                 # ── Survivorship filter: exclude delisted/unlisted stocks ──
-                period_date = str(test_period.start_time.date())
+                market_sessions = price_matrix.index[price_matrix.index.to_period(frequency) == test_period]
+                if market_sessions.empty:
+                    continue
+                period_date = str(market_sessions.max().date())
                 test_symbols_bare = [
                     s.replace(".NS", "").replace(".BO", "")
                     for s in test_df["symbol"].unique()
@@ -730,8 +761,7 @@ class VectorBTEngine:
                     as_of_date=period_date,
                     candidates=test_symbols_bare,
                 )
-                valid_canonical = {_canonical_symbol(s) for s in valid_bare}
-                test_df = test_df[test_df["symbol"].isin(valid_canonical)]
+                test_df = test_df[test_df["symbol"].str.replace(r"\.(NS|BO)$", "", regex=True).isin(set(valid_bare))]
                 if test_df.empty:
                     continue
 
@@ -811,12 +841,12 @@ class VectorBTEngine:
                 X_test = _sanitize_walk_forward_features(test_df[feature_cols])
                 test_df["prediction"] = model.predict(X_test)
                 test_df = test_df.replace([np.inf, -np.inf], np.nan).dropna(
-                    subset=["prediction", "forward_return"]
+                    subset=["prediction"]
                 )
                 if test_df.empty:
                     continue
 
-                ranked = test_df.sort_values("prediction", ascending=False)
+                ranked = test_df.sort_values(["prediction", "symbol"], ascending=[False, True])
                 top_count = max(1, int(np.ceil(len(ranked) * (1 - float(top_quantile)))))
                 if min_positions is not None:
                     # Diversification floor: never let a small eligible
@@ -828,6 +858,15 @@ class VectorBTEngine:
                     top_count = min(top_count, int(max_positions))
                 top_count = min(top_count, len(ranked))
                 selected = ranked.head(top_count)
+                if selected["forward_return"].isna().any():
+                    incomplete_folds.append({
+                        "test_period": str(test_period),
+                        "selected_symbols": selected["symbol"].tolist(),
+                        "missing_return_symbols": selected.loc[
+                            selected["forward_return"].isna(), "symbol"
+                        ].tolist(),
+                    })
+                    continue
                 current_positions = set(selected["symbol"].tolist())
                 holdings_counts[test_period] = len(current_positions)
                 turnover = _portfolio_turnover(previous_positions, current_positions)
@@ -862,15 +901,15 @@ class VectorBTEngine:
                 previous_positions = current_positions
 
             if not net_returns:
-                return {"status": "NO_VALID_FOLDS", "folds": 0}
+                return {"status": "NO_VALID_FOLDS", "folds": 0, "incomplete_folds": incomplete_folds}
 
             gross_series = pd.Series(gross_returns).sort_index()
             net_series = pd.Series(net_returns).sort_index()
             turnover_series = pd.Series(turnovers).sort_index()
 
-            metrics = benchmark_metrics(net_series, benchmark_returns)
+            metrics = benchmark_metrics(net_series, benchmark_returns, periods_per_year)
             result = {
-                "status": "OK",
+                "status": "PARTIAL" if incomplete_folds else "OK",
                 "strategy": "xgboost_walk_forward",
                 "rebalance_frequency": frequency,
                 "benchmark_symbol": self.benchmark_symbol,
@@ -894,6 +933,7 @@ class VectorBTEngine:
                 "avg_holdings": float(np.mean(list(holdings_counts.values()))) if holdings_counts else 0.0,
                 "min_holdings_observed": int(min(holdings_counts.values())) if holdings_counts else 0,
                 "fold_details": folds,
+                "incomplete_folds": incomplete_folds,
             }
             result.update(_clean_metrics(metrics))
             return _clean_metrics(result)
@@ -909,7 +949,7 @@ class VectorBTEngine:
         (Replaces the old SMA momentum crossover strategy).
         """
         try:
-            clean_symbols = [s + ".NS" if not s.endswith((".NS", ".BO")) else s for s in symbols if isinstance(s, str) and s.strip()]
+            clean_symbols = sorted({_canonical_symbol(s) for s in symbols if isinstance(s, str) and s.strip()})
             if not clean_symbols:
                 return {}
 
@@ -921,7 +961,7 @@ class VectorBTEngine:
 
                 from db.db_core import get_db_connection
                 seq_placeholders = ", ".join([f":s{idx}" for idx in range(len(clean_symbols))])
-                query = f"SELECT symbol, as_of_date, score FROM fundamentals_pit WHERE symbol IN ({seq_placeholders})"
+                query = f"SELECT * FROM fundamentals_pit WHERE symbol IN ({seq_placeholders})"
                 params = {f"s{idx}": s for idx, s in enumerate(clean_symbols)}
                 with get_db_connection() as conn:
                     scores_df = pd.read_sql_query(text(query), conn, params=params)
@@ -929,7 +969,10 @@ class VectorBTEngine:
                 _log.error(f"[VectorBT] Error reading DB: {e}")
                 scores_df = pd.DataFrame(columns=["symbol", "as_of_date", "score"])
 
-            # 2. Fetch historical prices
+            scores_df = prepare_pit_history(scores_df)
+
+            # 2. Fetch daily adjusted prices so monthly closing sessions are
+            # observable (monthly provider bars are labeled at month start).
             _log.info("[VectorBT] Downloading price data...")
             download_symbols = clean_symbols.copy()
             if self.benchmark_symbol and self.benchmark_symbol not in download_symbols:
@@ -937,7 +980,7 @@ class VectorBTEngine:
             df = yf.download(
                 download_symbols,
                 period=self.period,
-                interval="1mo",
+                interval="1d",
                 progress=False,
                 group_by="ticker",
                 auto_adjust=True,
@@ -947,16 +990,7 @@ class VectorBTEngine:
 
             # Helper to extract Close price series safely
             def get_close_series(sym):
-                if isinstance(df.columns, pd.MultiIndex):
-                    if (sym, "Close") in df.columns:
-                        return df[(sym, "Close")]
-                    if ("Close", sym) in df.columns:
-                        return df[("Close", sym)]
-                    if sym in df and isinstance(df[sym], pd.DataFrame) and "Close" in df[sym]:
-                        return df[sym]["Close"]
-                elif "Close" in df:
-                    return df["Close"]
-                return pd.Series(dtype=float)
+                return _extract_close_series(df, sym, single_symbol=len(download_symbols) == 1)
 
             close_prices = {}
             for sym in clean_symbols:
@@ -969,32 +1003,29 @@ class VectorBTEngine:
                 if self.benchmark_symbol
                 else pd.Series(dtype=float)
             )
-            # Forward benchmark labels: the latest month is dropped because it has
-            # no realized next-month return, matching the stock return labels.
-            benchmark_returns = benchmark_close.sort_index().pct_change().shift(-1).dropna()
-
             results = {}
             # Base metrics fallback
             for sym in clean_symbols:
-                status = "OK" if sym in close_prices else "INSUFFICIENT_DATA"
+                status = "NO_TRADES" if sym in close_prices else "INSUFFICIENT_DATA"
                 results[sym] = {
                     "symbol": sym,
-                    "cagr": 0.0,
-                    "gross_cagr": 0.0,
-                    "win_rate": 0.0,
-                    "max_drawdown": 0.0,
-                    "sharpe_ratio": 0.0,
-                    "sortino_ratio": 0.0,
-                    "calmar_ratio": 0.0,
-                    "transaction_cost_drag": 0.0,
+                    "cagr": None,
+                    "gross_cagr": None,
+                    "win_rate": None,
+                    "max_drawdown": None,
+                    "sharpe_ratio": None,
+                    "sortino_ratio": None,
+                    "calmar_ratio": None,
+                    "transaction_cost_drag": None,
                     "turnover": 0.0,
                     "benchmark_symbol": self.benchmark_symbol,
-                    "benchmark_cagr": 0.0,
-                    "alpha_cagr": 0.0,
-                    "alpha_monthly": 0.0,
-                    "beta": 0.0,
-                    "tracking_error": 0.0,
-                    "information_ratio": 0.0,
+                    "benchmark_cagr": None,
+                    "alpha_cagr": None,
+                    "alpha_monthly": None,
+                    "beta": None,
+                    "tracking_error": None,
+                    "information_ratio": None,
+                    "benchmark_matched_periods": 0,
                     "benchmark_status": "NO_DATA",
                     "status": status,
                 }
@@ -1003,15 +1034,20 @@ class VectorBTEngine:
                 return results
 
             price_matrix = pd.DataFrame(close_prices).sort_index()
-            # Forward 1-month labels: period T score maps to period T+1 return.
-            # The final month remains NaN after shift(-1) and is excluded when
-            # each symbol's return series is dropna()'d below.
-            returns = price_matrix.pct_change().shift(-1)
+            if not benchmark_close.empty:
+                price_matrix = price_matrix.reindex(price_matrix.index.union(benchmark_close.index).sort_values())
+            returns = _forward_period_returns(price_matrix, "M")
+            benchmark_returns = _forward_period_returns(benchmark_close.reindex(price_matrix.index), "M")
 
             if scores_df.empty:
                 _log.info("[VectorBT] No historical scores found. Approximating with buy & hold.")
                 for sym in price_matrix.columns:
                     monthly_returns = returns[sym].dropna()
+                    if monthly_returns.empty:
+                        results[sym]["status"] = "INSUFFICIENT_DATA"
+                        continue
+                    results[sym]["status"] = "BUY_HOLD_FALLBACK"
+                    results[sym]["strategy"] = "buy_and_hold"
                     entry_turnover = pd.Series(0.0, index=monthly_returns.index)
                     if not entry_turnover.empty:
                         entry_turnover.iloc[0] = 1.0
@@ -1029,6 +1065,8 @@ class VectorBTEngine:
                     )
                     results[sym]["gross_cagr"] = gross_cagr
                     results[sym]["cagr"] = net_cagr
+                    results[sym]["win_rate"] = float((net_monthly_returns > 0).mean() * 100)
+                    results[sym]["max_drawdown"] = _max_drawdown_pct(net_monthly_returns)
                     results[sym]["transaction_cost_drag"] = self._sanitize_metric(
                         gross_cagr - net_cagr, 0.0
                     )
@@ -1043,19 +1081,15 @@ class VectorBTEngine:
                     )
                     results[sym]["turnover"] = 1.0
                     metrics = benchmark_metrics(net_monthly_returns, benchmark_returns)
-                    results[sym].update(
-                        {k: self._sanitize_metric(v, v) if k != "benchmark_status" else v for k, v in metrics.items()}
-                    )
+                    results[sym].update(_clean_metrics(metrics))
                 return results
 
             # 3. Align scores with monthly dates and quintile sort
-            scores_df["date"] = pd.to_datetime(scores_df["as_of_date"]).dt.to_period("M")
-            scores_df["score"] = pd.to_numeric(scores_df["score"], errors="coerce").fillna(0)
-
-            # Map returns to same monthly period
-            returns.index = returns.index.to_period("M")
-            if not benchmark_returns.empty:
-                benchmark_returns.index = benchmark_returns.index.to_period("M")
+            scores_df["date"] = _rebalance_periods(scores_df["as_of_date"], price_matrix.index, "M")
+            scores_df["symbol"] = scores_df["symbol"].map(_canonical_symbol)
+            scores_df["score"] = pd.to_numeric(scores_df["score"], errors="coerce").replace([np.inf, -np.inf], np.nan)
+            scores_df = scores_df.dropna(subset=["score"])
+            scores_df = scores_df.sort_values("as_of_date", kind="stable")
 
             monthly_scores = scores_df.pivot_table(index="date", columns="symbol", values="score", aggfunc="last")
 
@@ -1077,7 +1111,10 @@ class VectorBTEngine:
                 columns=monthly_scores.columns,
             )
             for period in common_dates:
-                period_date = str(period.start_time.date())
+                period_sessions = price_matrix.index[price_matrix.index.to_period("M") == period]
+                if period_sessions.empty:
+                    continue
+                period_date = str(period_sessions.max().date())
                 syms_bare = [
                     s.replace(".NS", "").replace(".BO", "")
                     for s in monthly_scores.columns
@@ -1108,7 +1145,15 @@ class VectorBTEngine:
 
                 position = top_q[sym].reindex(common_dates).fillna(False)
                 turnover = _entry_turnover(position)
-                selected_returns = sym_returns[position].dropna()
+                results[sym]["missing_return_periods"] = int(sym_returns[position].isna().sum())
+                if not position.any():
+                    continue
+                if results[sym]["missing_return_periods"]:
+                    results[sym]["status"] = "PARTIAL"
+                    continue
+                # Non-held months are cash, so CAGR uses the full strategy
+                # evaluation window instead of only months with trades.
+                selected_returns = sym_returns.where(position, 0.0)
                 selected_turnover = turnover.reindex(selected_returns.index).fillna(0.0)
                 sym_strat_returns = apply_transaction_costs(
                     selected_returns,
@@ -1122,7 +1167,7 @@ class VectorBTEngine:
                         np.prod(1 + selected_returns) ** (12 / len(selected_returns)) - 1
                     ) * 100
                     cagr = (np.prod(1 + sym_strat_returns) ** (12 / len(sym_strat_returns)) - 1) * 100
-                    win_rate = (sym_strat_returns > 0).mean() * 100
+                    win_rate = (sym_strat_returns[position] > 0).mean() * 100
 
                     # Approximated drawdowns & sharpe
                     cum_returns = (1 + sym_strat_returns).cumprod()
@@ -1145,9 +1190,7 @@ class VectorBTEngine:
                     )
                     results[sym]["turnover"] = self._sanitize_metric(selected_turnover.sum(), 0.0)
                     metrics = benchmark_metrics(sym_strat_returns, benchmark_returns)
-                    results[sym].update(
-                        {k: self._sanitize_metric(v, v) if k != "benchmark_status" else v for k, v in metrics.items()}
-                    )
+                    results[sym].update(_clean_metrics(metrics))
                     results[sym]["status"] = "OK"
 
             return results

@@ -25,6 +25,8 @@ interface SignalGridProps {
   onSearch: (term: string) => void
   highReliabilityOnly: boolean
   onToggleReliability: (val: boolean) => void
+  shortlistOnly: boolean
+  onToggleShortlist: (val: boolean) => void
 }
 
 function formatTimestamp(value: string | null): string {
@@ -90,6 +92,8 @@ function SearchPanel({
           <button
             type="button"
             disabled={disabled}
+            title="Fresh source data and data quality of at least 90%"
+            aria-pressed={highReliabilityOnly}
             onClick={() => onToggleReliability(!highReliabilityOnly)}
             className={`w-full flex items-center justify-between p-3 rounded-xl border transition-all touch-target ${
                 highReliabilityOnly 
@@ -195,6 +199,8 @@ export function SignalGrid({
   onSearch,
   highReliabilityOnly,
   onToggleReliability,
+  shortlistOnly,
+  onToggleShortlist,
 }: SignalGridProps) {
   const hasSearch = searchTerm.trim().length > 0
   const isEmptyUniverse = !loading && totalSignalCount === 0
@@ -216,12 +222,16 @@ export function SignalGrid({
                 Signal Lattice
               </p>
               <h2 className="font-display text-3xl font-black tracking-tight">
-                Institutional sweep across the live multibagger feed
+                Momentum & growth shortlist
               </h2>
               <p className="max-w-2xl text-sm leading-relaxed text-brand-text-dim">
-                The dashboard now consumes normalized contracts from the backend and
-                keeps stale data visible when a refresh misses.
+                3–12 month research candidates ranked by momentum, quality and valuation.
+                Watch candidates still need entry or data verification.
               </p>
+              <button type="button" aria-pressed={shortlistOnly} onClick={() => onToggleShortlist(!shortlistOnly)}
+                className="rounded-xl border border-brand-primary/30 px-3 py-2 text-xs font-mono text-brand-primary">
+                {shortlistOnly ? 'Show all ranked stocks' : 'Show shortlist only'}
+              </button>
             </div>
 
             <div className="min-w-[180px] rounded-2xl border border-white/10 bg-white/5 px-4 py-3">
@@ -251,7 +261,7 @@ export function SignalGrid({
               </p>
               <p className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] font-mono font-bold uppercase tracking-wide text-brand-text-dim">
                 <span>Showing {signals.length}/{totalSignalCount} signals</span>
-                <span>Top 100 by score</span>
+                <span>Top 150 by pick rank</span>
               </p>
             </div>
           </div>
@@ -309,8 +319,8 @@ export function SignalGrid({
         {isEmptyUniverse ? (
           <SignalGridStatus
             icon={<Inbox className="h-6 w-6" />}
-            title="No live signals returned"
-            message="The backend responded successfully but the signal universe is empty right now. This usually means the screener has not populated the database yet."
+            title={error ? "Signal feed unavailable" : "No live signals returned"}
+            message={error ? "The stock request failed. Try syncing again." : "The backend returned an empty signal universe."}
             actionLabel="Retry sync"
             onAction={onRetry}
           />
@@ -319,8 +329,10 @@ export function SignalGrid({
         {isEmptySearch ? (
           <SignalGridStatus
             icon={<Search className="h-6 w-6" />}
-            title={`No matches for "${searchTerm.trim()}"`}
-            message="Try a ticker, a broader company fragment, or a sector keyword to widen the sweep."
+            title={hasSearch ? `No matches for "${searchTerm.trim()}"` : highReliabilityOnly ? "No fresh high-reliability signals" : "No shortlist candidates"}
+            message={hasSearch ? "Try a ticker, company fragment, or sector keyword, or show all ranked stocks." : highReliabilityOnly ? "Clear the reliability filter to see all signals." : "Review the full ranked feed for screening reasons."}
+            actionLabel={highReliabilityOnly ? "Clear reliability filter" : shortlistOnly ? "Show all ranked stocks" : undefined}
+            onAction={highReliabilityOnly ? () => onToggleReliability(false) : shortlistOnly ? () => onToggleShortlist(false) : undefined}
           />
         ) : null}
 

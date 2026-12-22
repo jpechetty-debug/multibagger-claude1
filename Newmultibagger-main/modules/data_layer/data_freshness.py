@@ -12,6 +12,10 @@ Provides hard freshness rules:
 from __future__ import annotations
 
 import time
+import hashlib
+import math
+import sqlite3
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
@@ -19,17 +23,19 @@ from enum import StrEnum
 from typing import Any
 
 from core.observability.logger import get_logger
+from config import MAX_FUNDAMENTAL_AGE_DAYS, STALE_DATA_WARNING_DAYS
 from modules.db_utils import get_db_connection
+from db.date_utils import strict_normalize_date
+from modules.symbol_utils import active_scan_symbols, canonical_symbol
 
 _log = get_logger(__name__)
 
 
-# ── Freshness Thresholds (configurable via env in future) ────────────────────
-FRESH_MAX_DAYS = 7       # Data ≤7 days old = FRESH
-STALE_MAX_DAYS = 21      # Data 8-21 days old = STALE
-# >STALE_MAX_DAYS = EXPIRED
-
-BUY_BLOCK_AGE_DAYS = 30  # Block BUY labels only if data older than 30 days
+# Quarterly fundamentals follow the same age limits as the scoring engine.
+# A scan timestamp is distinct from the availability date of a filing.
+FRESH_MAX_DAYS = min(STALE_DATA_WARNING_DAYS, MAX_FUNDAMENTAL_AGE_DAYS)
+STALE_MAX_DAYS = MAX_FUNDAMENTAL_AGE_DAYS
+BUY_BLOCK_AGE_DAYS = MAX_FUNDAMENTAL_AGE_DAYS
 
 UNIVERSE_STALE_ALERT_PCT = 20.0  # Alert if >20% universe is stale
 
@@ -45,11 +51,17 @@ class FreshnessStatus(StrEnum):
 class FreshnessReport:
     status: FreshnessStatus
     latest_as_of_date: str | None
-    age_days: int
+    age_days: int | None
     source: str
     data_quality: float  # 0-100
     scheduled_refresh: dict[str, Any]
-    universe_counts: dict[str, int]  # fresh, stale, expired
+    universe_counts: dict[str, int | None]
+    universe_version: str
+    alert_message: str | None
+    buy_block_age_days: int = BUY_BLOCK_AGE_DAYS
+    available: bool = True
+    fresh_max_days: int = FRESH_MAX_DAYS
+    stale_max_days: int = STALE_MAX_DAYS
 
 
 @dataclass(frozen=True)
@@ -69,15 +81,32 @@ class UniverseQuality:
     stale_count: int
     expired_count: int
     incomplete_count: int
-    stale_pct: float
+    stale_pct: float | None
     alert_active: bool
     alert_message: str | None
+    universe_version: str
+    observed_count: int
+    missing_count: int | None
+    buy_eligible_count: int
+    available: bool = True
+
+
+@dataclass(frozen=True)
+class StockFreshness:
+    status: FreshnessStatus
+    source_date: str | None
+    age_days: int | None
+    buy_eligible: bool
+    reason: str
+    complete: bool
 
 
 # ── Internal DB helpers ──────────────────────────────────────────────────────
 
 def _get_stocks_connection():
-    return get_db_connection("stocks.db")
+    from db.db_core import DB_PATH
+
+    return get_db_connection(DB_PATH)
 
 def _get_cache_connection():
     return get_db_connection("data_cache.db")
@@ -190,18 +219,13 @@ provider_tracker = ProviderCallTracker()
 
 
 
-def _date_age_days(date_str: str | None) -> int:
-    if not date_str:
-        return 999
-    try:
-        as_of = datetime.fromisoformat(date_str[:10]).date()
-        today_ist = datetime.now(ZoneInfo("Asia/Kolkata")).date()
-        return (today_ist - as_of).days
-    except (ValueError, TypeError):
-        return 999
+def _market_today() -> date:
+    return datetime.now(ZoneInfo("Asia/Kolkata")).date()
 
 
-def classify_freshness(age_days: int) -> FreshnessStatus:
+def classify_freshness(age_days: int | None) -> FreshnessStatus:
+    if age_days is None or age_days < 0:
+        return FreshnessStatus.UNKNOWN
     if age_days <= FRESH_MAX_DAYS:
         return FreshnessStatus.FRESH
     if age_days <= STALE_MAX_DAYS:
@@ -209,101 +233,230 @@ def classify_freshness(age_days: int) -> FreshnessStatus:
     return FreshnessStatus.EXPIRED
 
 
-def should_block_buy_label(age_days: int) -> bool:
-    return age_days > BUY_BLOCK_AGE_DAYS
+def should_block_buy_label(age_days: int | None) -> bool:
+    return age_days is None or age_days < 0 or age_days > BUY_BLOCK_AGE_DAYS
 
 
-# ── Public API ───────────────────────────────────────────────────────────────
+def _valid_score_price(record: dict) -> bool:
+    try:
+        score, price = float(record.get("score")), float(record.get("price"))
+        return math.isfinite(score) and 0 <= score <= 100 and math.isfinite(price) and price > 0
+    except (ValueError, TypeError):
+        return False
+
+
+def assess_stock_freshness(record: dict, *, reference_date: date | None = None,
+                           historical: bool = False) -> StockFreshness:
+    """Assess source age and provenance using one market-local calendar."""
+    reference = reference_date or _market_today()
+    source = record.get("source_as_of_date") if historical and record.get("batch_id") else record.get("as_of_date")
+    capture = record.get("source_updated_at") if historical else record.get("updated_at")
+
+    def unknown(reason, normalized=None):
+        return StockFreshness(FreshnessStatus.UNKNOWN, normalized, None, False, reason, False)
+
+    flags = str(record.get("data_quality_flags") or "").upper()
+    if "PIT_GATE_SKIPPED_MISSING_DATES" in flags:
+        return unknown("Fundamental source or report date missing")
+    if "UNPARSEABLE_AS_OF_DATE" in flags:
+        return unknown("Source date invalid")
+    if source is None or (isinstance(source, str) and not source.strip()):
+        return unknown("Source date missing")
+    try:
+        normalized = strict_normalize_date(source)
+        source_day = date.fromisoformat(normalized)
+    except (ValueError, TypeError, OverflowError):
+        return unknown("Source date invalid")
+    if source_day > reference:
+        return unknown("Source date is in the future", normalized)
+    if capture is not None and capture != "":
+        try:
+            capture_day = date.fromisoformat(strict_normalize_date(capture))
+        except (ValueError, TypeError, OverflowError):
+            return unknown("Capture date invalid", normalized)
+        if capture_day > reference:
+            return unknown("Capture date is in the future", normalized)
+        if source_day > capture_day:
+            return unknown("Source date is after capture", normalized)
+
+    age = (reference - source_day).days
+    status = classify_freshness(age)
+    complete = _valid_score_price(record)
+    if not complete:
+        return StockFreshness(status, normalized, age, False, "Score or price missing or invalid", False)
+    blocked = should_block_buy_label(age)
+    reason = f"Source data is {age} days old" if blocked else f"Source data within {BUY_BLOCK_AGE_DAYS}-day BUY window"
+    return StockFreshness(status, normalized, age, not blocked, reason, True)
+
+
+def _date_age_days(date_str: str | None) -> int | None:
+    """Compatibility helper for callers that only need the source date age."""
+    result = assess_stock_freshness({"as_of_date": date_str, "score": 0, "price": 1})
+    return result.age_days
+
+
+def stock_signal_fields(record: dict, *, reference_date: date | None = None,
+                        historical: bool = False) -> dict:
+    """Normalize the persisted rating and enforce freshness for all BUY paths."""
+    freshness = assess_stock_freshness(record, reference_date=reference_date, historical=historical)
+    rating = str(record.get("rating") or "").strip().upper()
+    actions = {"BUY": "BUY", "STRONG BUY": "BUY", "STRONG BUY (ELITE)": "BUY",
+               "WATCH": "WATCH", "HOLD": "WATCH", "REJECT": "REJECT",
+               "AVOID": "REJECT", "DISQUALIFIED": "DISQUALIFIED"}
+    action = actions.get(rating)
+    if action is None:
+        try:
+            score = float(record.get("score") or 0)
+        except (ValueError, TypeError):
+            score = 0
+        action = "BUY" if score >= 92 else "WATCH" if score >= 80 else "REJECT" if score >= 60 else "DISQUALIFIED"
+    if action == "BUY" and not freshness.buy_eligible:
+        action = "WATCH"
+    return {
+        "signal_action": action,
+        "freshness_status": freshness.status,
+        "freshness_source_date": freshness.source_date,
+        "freshness_age_days": freshness.age_days,
+        "freshness_reason": freshness.reason,
+        "buy_eligible": freshness.buy_eligible,
+    }
+
+
+def _universe_version(symbols: list[str]) -> str:
+    return hashlib.sha256("\n".join(sorted(symbols)).encode()).hexdigest()[:16]
+
+
+def _read_active_records(conn, symbols: list[str]) -> dict[str, dict]:
+    """Use current picks, including older records retained after partial scans."""
+    conn.row_factory = sqlite3.Row
+    active = set(symbols)
+    records = {}
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(multibaggers)")}
+    quality_flags = "data_quality_flags" if "data_quality_flags" in columns else "NULL AS data_quality_flags"
+    for row in conn.execute(
+        f"SELECT symbol, score, price, as_of_date, updated_at, {quality_flags} "
+        "FROM multibaggers ORDER BY updated_at DESC, symbol"
+    ):
+        record = dict(row)
+        symbol = canonical_symbol(record["symbol"] or "")
+        if symbol in active and (symbol not in records or record["symbol"] == symbol):
+            records[symbol] = record
+    return records
+
+
+def _summarize_universe(symbols: list[str], assessments: dict[str, StockFreshness]) -> UniverseQuality:
+    total = len(symbols)
+    missing = total - len(assessments)
+    complete = [item for item in assessments.values() if item.complete]
+    fresh = sum(item.status == FreshnessStatus.FRESH for item in complete)
+    stale = sum(item.status == FreshnessStatus.STALE for item in complete)
+    expired = sum(item.status == FreshnessStatus.EXPIRED for item in complete)
+    incomplete = total - len(complete)
+    stale_pct = 100 * (stale + expired + incomplete) / total if total else 0.0
+    alert = stale_pct > UNIVERSE_STALE_ALERT_PCT
+    return UniverseQuality(
+        total_stocks=total, fresh_count=fresh, stale_count=stale, expired_count=expired,
+        incomplete_count=incomplete, stale_pct=round(stale_pct, 1), alert_active=alert,
+        alert_message=(f"{stale_pct:.0f}% of the active universe ({stale + expired + incomplete}/{total}) "
+                       "has stale, expired or incomplete data." if alert else None),
+        universe_version=_universe_version(symbols), observed_count=len(assessments),
+        missing_count=missing, buy_eligible_count=sum(item.buy_eligible for item in complete),
+    )
+
+
+def _unavailable_quality(symbols: list[str]) -> UniverseQuality:
+    return UniverseQuality(
+        total_stocks=len(symbols), fresh_count=0, stale_count=0, expired_count=0, incomplete_count=0,
+        stale_pct=None, alert_active=True, alert_message="Universe quality unavailable",
+        universe_version=_universe_version(symbols), observed_count=0, missing_count=None,
+        buy_eligible_count=0, available=False,
+    )
+
+
+def _universe_counts(quality: UniverseQuality) -> dict[str, int | None]:
+    return {"fresh": quality.fresh_count, "stale": quality.stale_count, "expired": quality.expired_count,
+            "incomplete": quality.incomplete_count, "total": quality.total_stocks,
+            "observed": quality.observed_count, "missing": quality.missing_count,
+            "buy_eligible": quality.buy_eligible_count}
 
 
 def get_freshness_report() -> FreshnessReport:
-    """Query the database for the latest as_of_date and compute freshness."""
+    """Report latest valid source date and full active-universe coverage."""
+    symbols = active_scan_symbols()
     try:
-        with _get_stocks_connection() as conn:
-            conn.row_factory = __import__("sqlite3").Row
-            # Get latest as_of_date from fundamentals_pit
-            row = conn.execute(
-                "SELECT MAX(as_of_date) as latest_date FROM fundamentals_pit"
-            ).fetchone()
-            latest_date = row["latest_date"] if row else None
-
-            # Data quality: % of stocks with non-null scores in latest snapshot
-            if latest_date:
-                quality_row = conn.execute(
-                    """SELECT
-                        COUNT(*) as total,
-                        SUM(CASE WHEN score IS NOT NULL AND score > 0 THEN 1 ELSE 0 END) as scored
-                    FROM fundamentals_pit WHERE as_of_date = ?""",
-                    (latest_date,),
-                ).fetchone()
-                total = quality_row["total"] or 1
-                scored = quality_row["scored"] or 0
-                data_quality = round((scored / total) * 100, 1)
-            else:
-                data_quality = 0.0
-
-            age = _date_age_days(latest_date)
-            status = classify_freshness(age)
-
-            # Check for scheduled refresh status
-            scheduled = _get_scheduled_refresh_status(conn)
-
-            # Calculate universe breakdown
-            quality = get_universe_quality()
-            universe_counts = {
-                "fresh": quality.fresh_count,
-                "stale": quality.stale_count,
-                "expired": quality.expired_count,
-                "incomplete": quality.incomplete_count,
-                "total": quality.total_stocks
-            }
-
+        with closing(_get_stocks_connection()) as conn:
+            records = _read_active_records(conn, symbols)
+            reference = _market_today()
+            assessments = {s: assess_stock_freshness(row, reference_date=reference) for s, row in records.items()}
+            quality = _summarize_universe(symbols, assessments)
+            latest = min((item for item in assessments.values() if item.complete and item.age_days is not None),
+                         key=lambda item: item.age_days, default=None)
             return FreshnessReport(
-                status=status,
-                latest_as_of_date=latest_date,
-                age_days=age,
-                source="fundamentals_pit",
-                data_quality=data_quality,
-                scheduled_refresh=scheduled,
-                universe_counts=universe_counts,
+                status=latest.status if latest else FreshnessStatus.UNKNOWN,
+                latest_as_of_date=latest.source_date if latest else None,
+                age_days=latest.age_days if latest else None,
+                source="multibaggers", data_quality=round(100 * (quality.total_stocks - quality.incomplete_count)
+                                                         / quality.total_stocks, 1) if quality.total_stocks else 0.0,
+                scheduled_refresh=_get_scheduled_refresh_status(conn),
+                universe_counts=_universe_counts(quality), universe_version=quality.universe_version,
+                alert_message=quality.alert_message,
             )
     except Exception as exc:
+        _log.error("Freshness report unavailable", error=str(exc))
+        quality = _unavailable_quality(symbols)
         return FreshnessReport(
-            status=FreshnessStatus.UNKNOWN,
-            latest_as_of_date=None,
-            age_days=999,
-            source="error",
-            data_quality=0.0,
-            scheduled_refresh={"status": "error", "message": str(exc)},
-            universe_counts={"fresh": 0, "stale": 0, "expired": 0, "incomplete": 0, "total": 0}
+            status=FreshnessStatus.UNKNOWN, latest_as_of_date=None, age_days=None,
+            source="error", data_quality=0.0, scheduled_refresh={"status": "unavailable"},
+            universe_counts=_universe_counts(quality), universe_version=quality.universe_version,
+            alert_message=quality.alert_message, available=False,
         )
 
 
 def _get_scheduled_refresh_status(conn) -> dict[str, Any]:
-    """Check when the last scan ran and estimate next expected scan."""
+    """Report the last persisted capture and the latest tracked scan outcome."""
+    market_zone = ZoneInfo("Asia/Kolkata")
+    summary: dict[str, Any] = {"status": "unknown", "last_scan": None}
+    last_dt = None
     try:
         row = conn.execute("SELECT MAX(updated_at) as last_update FROM multibaggers").fetchone()
         last_update = row["last_update"] if row else None
-
         if last_update:
-            try:
-                last_dt = datetime.fromisoformat(str(last_update))
-                age_hours = (datetime.now() - last_dt).total_seconds() / 3600
-                return {
-                    "last_scan": str(last_update),
-                    "age_hours": round(age_hours, 1),
-                    "status": "recent" if age_hours < 24 else "overdue",
-                    "next_expected": "Within 24h (automated)"
-                    if age_hours < 24
-                    else "OVERDUE — manual scan recommended",
-                }
-            except (ValueError, TypeError):
-                pass
+            last_dt = datetime.fromisoformat(str(last_update))
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=market_zone)
+            age_hours = (datetime.now(market_zone) - last_dt).total_seconds() / 3600
+            summary.update(
+                last_scan=str(last_update),
+                age_hours=round(age_hours, 1) if age_hours >= 0 else None,
+                status="invalid_date" if age_hours < 0 else "recent" if age_hours < 24 else "overdue",
+            )
+    except (ValueError, TypeError):
+        summary["status"] = "invalid_date"
+    except Exception as exc:
+        _log.warning("Scan capture time unavailable", error=str(exc))
+        summary["status"] = "unavailable"
 
-        return {"status": "unknown", "last_scan": None}
-    except Exception as e:
-        _log.error(f"Caught unhandled exception: {e}", exc_info=True)
-        return {"status": "unavailable"}
+    # The scan may have failed after updating some, all, or none of the rows.
+    # Use the job registry to distinguish that outcome from capture age.
+    try:
+        from worker.jobs import ACTIVE_STATES, latest_scan_job
+
+        latest = latest_scan_job()
+        if latest is not None:
+            when = latest.get("finished_at") or latest["created_at"]
+            job_dt = datetime.fromisoformat(when)
+            if latest["status"] in ACTIVE_STATES or last_dt is None or job_dt >= last_dt:
+                summary["job_status"] = latest["status"]
+                summary["job_progress"] = {
+                    key: latest["progress"][key] for key in ("total", "processed", "succeeded", "failed")
+                }
+                summary["job_timestamp"] = when
+                if latest["status"] != "completed":
+                    summary["status"] = latest["status"]
+    except Exception as exc:
+        _log.warning("Scan job status unavailable", error=str(exc))
+
+    return summary
 
 
 def get_provider_health() -> list[ProviderHealth]:
@@ -385,71 +538,15 @@ def _default_provider_health() -> list[ProviderHealth]:
 
 
 def get_universe_quality() -> UniverseQuality:
-    """Check what percentage of the universe has stale or incomplete fundamentals."""
+    """Measure freshness against the same configured symbols used by the scanner."""
+    symbols = active_scan_symbols()
     try:
-        with _get_stocks_connection() as conn:
-            conn.row_factory = __import__("sqlite3").Row
-            latest_row = conn.execute(
-                "SELECT MAX(as_of_date) as latest FROM fundamentals_pit"
-            ).fetchone()
-            latest_date = latest_row["latest"] if latest_row else None
-
-            if not latest_date:
-                return UniverseQuality(0, 0, 0, 0, 0, 0.0, False, None)
-
-            latest_age = _date_age_days(latest_date)
-
-            # Count total stocks
-            total_row = conn.execute(
-                "SELECT COUNT(DISTINCT symbol) as cnt FROM fundamentals_pit WHERE as_of_date = ?",
-                (latest_date,),
-            ).fetchone()
-            total = total_row["cnt"] if total_row else 0
-
-            # Count stocks with missing critical data (no score or no price)
-            incomplete_row = conn.execute(
-                """SELECT COUNT(DISTINCT symbol) as cnt FROM fundamentals_pit
-                   WHERE as_of_date = ?
-                     AND (score IS NULL OR score = 0 OR price IS NULL OR price = 0)""",
-                (latest_date,),
-            ).fetchone()
-            incomplete = incomplete_row["cnt"] if incomplete_row else 0
-
-            # All stocks in latest snapshot share the same as_of_date
-            # So freshness is uniform — classify by the snapshot age
-            if latest_age <= FRESH_MAX_DAYS:
-                fresh = total - incomplete
-                stale = 0
-                expired = 0
-            elif latest_age <= STALE_MAX_DAYS:
-                fresh = 0
-                stale = total - incomplete
-                expired = 0
-            else:
-                fresh = 0
-                stale = 0
-                expired = total - incomplete
-
-            stale_pct = ((stale + expired + incomplete) / max(total, 1)) * 100
-            alert_active = stale_pct > UNIVERSE_STALE_ALERT_PCT
-
-            alert_msg = None
-            if alert_active:
-                alert_msg = (
-                    f"ALERT: {stale_pct:.0f}% of universe ({stale + expired + incomplete}/{total}) "
-                    f"has stale or incomplete fundamentals. Data is {latest_age} days old."
-                )
-
-            return UniverseQuality(
-                total_stocks=total,
-                fresh_count=fresh,
-                stale_count=stale,
-                expired_count=expired,
-                incomplete_count=incomplete,
-                stale_pct=round(stale_pct, 1),
-                alert_active=alert_active,
-                alert_message=alert_msg,
-            )
-    except Exception as e:
-        _log.error(f"Caught unhandled exception: {e}", exc_info=True)
-        return UniverseQuality(0, 0, 0, 0, 0, 0.0, False, None)
+        with closing(_get_stocks_connection()) as conn:
+            records = _read_active_records(conn, symbols)
+            reference = _market_today()
+            return _summarize_universe(symbols, {
+                s: assess_stock_freshness(row, reference_date=reference) for s, row in records.items()
+            })
+    except Exception as exc:
+        _log.error("Universe quality unavailable", error=str(exc))
+        return _unavailable_quality(symbols)

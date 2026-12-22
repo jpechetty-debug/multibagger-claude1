@@ -15,6 +15,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlsplit, urlunsplit
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import yfinance as yf
@@ -24,7 +25,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from core.observability.logger import get_logger
 from modules.adapters.nse import NSEPythonProvider, PNSEAProvider
 from modules.adapters.nse_xbrl_provider import NSEXBRLProvider
-from modules.adapters.screener_in import ScreenerInProvider
+from modules.adapters.screener_in import QUARTERLY_SCHEMA_VERSION, SCREENER_MIN_DELAY, SCREENER_TIMEOUT, ScreenerInProvider
 from modules.data_utils import get_valid_trading_days, run_coroutine_sync
 from modules.db_utils import get_db_connection
 from modules.field_names import FIELD_MAPPING
@@ -97,6 +98,19 @@ SCREENER_FLOAT_FIELDS = (
     "high_52w",
     "low_52w",
     "pledge_pct",
+    "avg_volume_10d",
+    "earnings_velocity_qoq",
+    "earnings_velocity_yoy",
+    "quarterly_sales_yoy",
+    "quarterly_sales_yoy_prev",
+    "quarterly_pat_yoy_prev",
+    "quarterly_pat_cr",
+    "quarterly_pat_year_ago_cr",
+    "quarterly_net_margin",
+    "quarterly_net_margin_year_ago",
+    "quarterly_operating_margin",
+    "quarterly_operating_margin_year_ago",
+    "margin_expansion_slope",
     "roce",
     "median_pat_growth",
     "ml_rank_score",
@@ -121,6 +135,8 @@ SCREENER_INT_FIELDS = (
     "sector_leader",
     "institutional_interest",
     "piotroski_score",
+    "history_bars_1y",
+    "quarterly_date_estimated",
 )
 SCREENER_TEXT_FIELDS = (
     "sector",
@@ -128,6 +144,14 @@ SCREENER_TEXT_FIELDS = (
     "technical_signal",
     "analyst_rating",
     "as_of_date",
+    "pledge_report_date",
+    "pledge_published_date",
+    "pledge_source",
+    "last_price_date",
+    "price_history_source",
+    "quarter_end",
+    "quarterly_as_of_date",
+    "quarterly_source",
     "last_audited",
     "updated_at",
     "super_investors",
@@ -346,6 +370,29 @@ class ScreenerRow(BaseModel):
     pledge_pct: float | None = Field(
         default=None, validation_alias=_validation_alias("Pledge_Pct", "pledge_pct")
     )
+    pledge_report_date: str | None = Field(default=None, validation_alias=_validation_alias("Pledge_Report_Date", "pledge_report_date"))
+    pledge_published_date: str | None = Field(default=None, validation_alias=_validation_alias("Pledge_Published_Date", "pledge_published_date"))
+    pledge_source: str | None = Field(default=None, validation_alias=_validation_alias("Pledge_Source", "pledge_source"))
+    last_price_date: str | None = Field(default=None, validation_alias=_validation_alias("Last_Price_Date", "last_price_date"))
+    price_history_source: str | None = Field(default=None, validation_alias=_validation_alias("Price_History_Source", "price_history_source"))
+    avg_volume_10d: float | None = Field(default=None, validation_alias=_validation_alias("Avg_Volume_10D", "avg_volume_10d"))
+    history_bars_1y: int | None = Field(default=None, validation_alias=_validation_alias("History_Bars_1Y", "history_bars_1y"))
+    quarter_end: str | None = Field(default=None, validation_alias=_validation_alias("Quarter_End", "quarter_end"))
+    quarterly_as_of_date: str | None = Field(default=None, validation_alias=_validation_alias("Quarterly_As_Of_Date", "quarterly_as_of_date"))
+    quarterly_source: str | None = Field(default=None, validation_alias=_validation_alias("Quarterly_Source", "quarterly_source"))
+    quarterly_date_estimated: int | None = Field(default=None, validation_alias=_validation_alias("Quarterly_Date_Estimated", "quarterly_date_estimated"))
+    earnings_velocity_yoy: float | None = Field(default=None, validation_alias=_validation_alias("Earnings_Velocity_YoY%", "earnings_velocity_yoy"))
+    earnings_velocity_qoq: float | None = Field(default=None, validation_alias=_validation_alias("Earnings_Velocity_QoQ%", "earnings_velocity_qoq"))
+    quarterly_sales_yoy: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_Sales_YoY%", "quarterly_sales_yoy"))
+    quarterly_sales_yoy_prev: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_Sales_YoY_Prev%", "quarterly_sales_yoy_prev"))
+    quarterly_pat_yoy_prev: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_PAT_YoY_Prev%", "quarterly_pat_yoy_prev"))
+    quarterly_pat_cr: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_PAT_Cr", "quarterly_pat_cr"))
+    quarterly_pat_year_ago_cr: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_PAT_Year_Ago_Cr", "quarterly_pat_year_ago_cr"))
+    quarterly_net_margin: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_NPM%", "quarterly_net_margin"))
+    quarterly_net_margin_year_ago: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_NPM_Year_Ago%", "quarterly_net_margin_year_ago"))
+    quarterly_operating_margin: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_OPM%", "quarterly_operating_margin"))
+    quarterly_operating_margin_year_ago: float | None = Field(default=None, validation_alias=_validation_alias("Qtr_OPM_Year_Ago%", "quarterly_operating_margin_year_ago"))
+    margin_expansion_slope: float | None = Field(default=None, validation_alias=_validation_alias("Margin_Expansion_Slope", "margin_expansion_slope"))
     piotroski_score: int | None = Field(
         default=None, validation_alias=_validation_alias("Piotroski_Score", "piotroski_score")
     )
@@ -584,6 +631,10 @@ class DataManager:
         self.providers = self._build_fundamental_provider_chain()
 
         self.cache = PersistentCache()
+        self._pledge_lock = asyncio.Lock()
+        self._pledge_records = None
+        self._pledge_day = None
+        self._pledge_retry_at = 0.0
         self.bhavcopy_prices: dict[str, dict] = {}
         current_year = datetime.now().year
         self.valid_trading_days = get_valid_trading_days(
@@ -690,10 +741,55 @@ class DataManager:
             from modules.adapters.bhavcopy_history import update_cache
 
             await asyncio.get_running_loop().run_in_executor(
-                self.executor, lambda: update_cache(days=15)
+                self.executor, update_cache
             )
         except Exception as e:
             logger.warning(f"Bhavcopy history top-up failed, history may fall back to yfinance: {e}")
+
+    async def async_fetch_pledge(self, symbol: str, *, allow_filing: bool = False) -> dict:
+        """Share one daily exchange disclosure snapshot across all scan symbols."""
+        from modules.adapters.nse_pledge import fetch_bulk, fetch_filing
+        from modules.symbol_utils import canonical_symbol, db_symbol
+
+        symbol = canonical_symbol(symbol)
+        if not symbol.endswith(".NS"):
+            return {}
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+        key = f"nse_pledge_v1_{today}"
+        async with self._pledge_lock:
+            if (self._pledge_records is None or self._pledge_day != today
+                    or (not self._pledge_records and time.time() >= self._pledge_retry_at)):
+                cached = self.cache.get(key) or {}
+                if "records" not in cached or cached.get("retry_at", float("inf")) < time.time():
+                    try:
+                        records = await asyncio.get_running_loop().run_in_executor(self.executor, fetch_bulk, today)
+                        cached = {"records": records}
+                        if not records:
+                            cached["retry_at"] = time.time() + 900
+                    except Exception as exc:
+                        logger.warning(f"NSE pledge disclosure unavailable: {exc}")
+                        cached = {"records": {}, "retry_at": time.time() + 900}
+                    self.cache.set(key, cached)
+                self._pledge_records = cached["records"]
+                self._pledge_day = today
+                self._pledge_retry_at = cached.get("retry_at", float("inf"))
+        clean = db_symbol(symbol)
+        evidence = self._pledge_records.get(clean)
+        if evidence:
+            return dict(evidence)
+        filing_key = f"nse_pledge_filing_v1_{today}_{clean}"
+        cached = self.cache.get(filing_key)
+        if cached is None:
+            if not allow_filing:
+                return {}
+            try:
+                evidence = await asyncio.get_running_loop().run_in_executor(self.executor, fetch_filing, clean, today)
+            except Exception as exc:
+                logger.warning(f"NSE shareholding filing unavailable for {clean}: {exc}")
+                return {}
+            cached = {"evidence": evidence or {}}
+            self.cache.set(filing_key, cached)
+        return dict(cached.get("evidence") or {})
 
     def _get_bhavcopy_price(self, symbol: str) -> float | None:
         """Get price from pre-loaded bhavcopy data."""
@@ -730,7 +826,7 @@ class DataManager:
         async with self.semaphore:
             cache_key = f"fund_{symbol}"
             cached = self.cache.get(cache_key)
-            if cached:
+            if cached and (cached.get("source") != "screener_in" or cached.get("_quarterly_schema_version") == QUARTERLY_SCHEMA_VERSION):
                 cached["data_freshness"] = "live (cached within TTL)"
                 return cast(dict[str, Any], cached)
 
@@ -748,6 +844,10 @@ class DataManager:
                         if provider.name == "yfinance"
                         else self.provider_timeout_seconds
                     )
+                    if provider.name == "screener_in":
+                        # Allow the provider's bounded consolidated/standalone
+                        # requests and its shared request-spacing queue to finish.
+                        timeout_s = max(timeout_s, 2 * SCREENER_TIMEOUT + (self.max_concurrency + 1) * SCREENER_MIN_DELAY + 1)
 
                     # Use safe_fetch with timeout
                     data = await asyncio.wait_for(
@@ -854,7 +954,7 @@ class DataManager:
         except Exception as exc:
             logger.warning(f"bhavcopy history failed for {symbol}: {exc}")
             df = pd.DataFrame()
-        if len(df) >= 20:
+        if not df.empty:
             return df
 
         async with self.semaphore:
@@ -892,7 +992,7 @@ class DataManager:
             if glitch_mask.any():
                 df = df[~glitch_mask]
             if "Volume" in df.columns:
-                df.loc[df["Volume"] < 0, "Volume"] = 0
+                df.loc[df["Volume"] < 0, "Volume"] = float("nan")
 
             today = datetime.now().date()
             if today not in self.valid_trading_days and (
@@ -901,6 +1001,7 @@ class DataManager:
                 and (pd.isna(df["Volume"].iloc[-1]) or df["Volume"].iloc[-1] == 0)
             ):
                 df = df.iloc[:-1]
+            df.attrs["source"] = "yfinance"
             return df
 
     def fetch_history(self, symbol: str, period: str = "1y") -> pd.DataFrame:

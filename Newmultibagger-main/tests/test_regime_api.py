@@ -71,3 +71,38 @@ def test_force_regime_accepts_labels_and_auto_reset():
     finally:
         config.FORCED_REGIME = original_forced_regime
         deps._cache_invalidate(deps.regime_cache)
+
+
+def test_expired_regime_cache_keeps_original_timestamp_if_provider_fails(monkeypatch):
+    from app_routes import regime as route
+
+    class Provider:
+        def get_market_regime(self):
+            return {"regime": "BULL", "vix": 12.0, "momentum_accel": 1.2}
+
+    class Unavailable:
+        def get_market_regime(self):
+            raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(config, "FORCED_REGIME", None)
+    monkeypatch.setattr(route.regime_cache, "ttl", -1)
+    monkeypatch.setattr(market_data_module, "MarketDataProvider", Provider)
+    route.regime_cache.invalidate()
+    try:
+        client = TestClient(main.app)
+        first = client.get("/api/regime_status").json()
+        assert first["stale"] is False
+        assert first["regime"] == "BULL"
+        monkeypatch.setattr(market_data_module, "MarketDataProvider", Unavailable)
+        cached = client.get("/api/regime_status").json()
+        assert cached["regime"] == first["regime"]
+        assert cached["timestamp"] == first["timestamp"]
+        assert cached["stale"] is True
+        assert cached["error"] == "provider unavailable"
+        route.regime_cache.invalidate()
+        cold = client.get("/api/regime_status").json()
+        assert cold["regime"] == "UNKNOWN"
+        assert cold["timestamp"] is None
+        assert cold["stale"] is True
+    finally:
+        route.regime_cache.invalidate()

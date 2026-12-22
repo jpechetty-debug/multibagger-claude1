@@ -97,12 +97,19 @@ class Multibagger(Base):
 
     # Multibagger Hunt
     pledge_pct = Column(Float)
+    pledge_report_date = Column(Date)
+    pledge_published_date = Column(Date)
+    pledge_source = Column(String)
     piotroski_score = Column(Integer)
 
     # Momentum Features
     ret_1m = Column(Float)
     ret_3m = Column(Float)
     ret_6m = Column(Float)
+    avg_volume_10d = Column(Float)
+    last_price_date = Column(Date)
+    price_history_source = Column(String)
+    history_bars_1y = Column(Integer)
     vol_breakout = Column(Float)
     dist_from_52w_high = Column(Float)
 
@@ -142,6 +149,20 @@ class Multibagger(Base):
     ocf_yield = Column(Float)
     earnings_velocity_qoq = Column(Float)
     earnings_velocity_yoy = Column(Float)
+    quarter_end = Column(Date)
+    quarterly_as_of_date = Column(Date)
+    quarterly_source = Column(String)
+    quarterly_date_estimated = Column(Integer)
+    quarterly_sales_yoy = Column(Float)
+    quarterly_sales_yoy_prev = Column(Float)
+    quarterly_pat_yoy_prev = Column(Float)
+    quarterly_pat_cr = Column(Float)
+    quarterly_pat_year_ago_cr = Column(Float)
+    quarterly_net_margin = Column(Float)
+    quarterly_net_margin_year_ago = Column(Float)
+    quarterly_operating_margin = Column(Float)
+    quarterly_operating_margin_year_ago = Column(Float)
+    margin_expansion_slope = Column(Float)
 
     __table_args__ = (
         CheckConstraint("pe_ratio >= -100 AND pe_ratio <= 1000"),
@@ -176,6 +197,15 @@ class FundamentalsPIT(Base):
     ret_1m = Column(Float)
     ret_3m = Column(Float)
     ret_6m = Column(Float)
+    rs_rating = Column(Float)
+    pledge_pct = Column(Float)
+    pledge_report_date = Column(Date)
+    pledge_published_date = Column(Date)
+    pledge_source = Column(String)
+    last_price_date = Column(Date)
+    price_history_source = Column(String)
+    avg_volume_10d = Column(Float)
+    history_bars_1y = Column(Integer)
     vol_breakout = Column(Float)
     dist_from_52w_high = Column(Float)
     ml_rank_score = Column(Float)
@@ -190,11 +220,35 @@ class FundamentalsPIT(Base):
     ocf_yield = Column(Float)
     earnings_velocity_qoq = Column(Float)
     earnings_velocity_yoy = Column(Float)
+    quarterly_as_of_date = Column(Date)
+    quarterly_source = Column(String)
+    quarterly_date_estimated = Column(Integer)
+    quarterly_sales_yoy = Column(Float)
+    quarterly_sales_yoy_prev = Column(Float)
+    quarterly_pat_yoy_prev = Column(Float)
+    quarterly_pat_cr = Column(Float)
+    quarterly_pat_year_ago_cr = Column(Float)
+    quarterly_net_margin = Column(Float)
+    quarterly_net_margin_year_ago = Column(Float)
+    quarterly_operating_margin = Column(Float)
+    quarterly_operating_margin_year_ago = Column(Float)
+    margin_expansion_slope = Column(Float)
 
     source_updated_at = Column(DateTime)
+    source_as_of_date = Column(Date)
+    report_date = Column(Date)
+    batch_id = Column(String)
     created_at = Column(DateTime, default=_utc_now)
 
     __table_args__ = (Index("idx_fundamentals_pit_as_of_date", "as_of_date"),)
+
+
+class PITSyncOutbox(Base):
+    """Durable pending writes to the secondary point-in-time store."""
+
+    __tablename__ = "pit_sync_outbox"
+    batch_id = Column(String, primary_key=True)
+    payload = Column(Text, nullable=False)
 
 
 class InstitutionalFlow(Base):

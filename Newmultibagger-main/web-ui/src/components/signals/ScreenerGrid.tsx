@@ -25,9 +25,11 @@ interface ScreenerGridProps {
   onSearch: (term: string) => void
   highReliabilityOnly: boolean
   onToggleReliability: (val: boolean) => void
+  shortlistOnly: boolean
+  onToggleShortlist: (val: boolean) => void
 }
 
-type SortField = 'score' | 'mlRankScore' | 'roe' | 'pe' | 'fScore' | 'marketCapCr' | 'symbol'
+type SortField = 'pickRank' | 'score' | 'ret3m' | 'ret6m' | 'roe' | 'pe' | 'fScore' | 'marketCapCr' | 'symbol'
 type SortDir = 'asc' | 'desc'
 
 export function ScreenerGrid({
@@ -42,16 +44,18 @@ export function ScreenerGrid({
   onSearch,
   highReliabilityOnly,
   onToggleReliability,
+  shortlistOnly,
+  onToggleShortlist,
 }: ScreenerGridProps) {
-  const [sortField, setSortField] = useState<SortField>('score')
-  const [sortDir, setSortDir] = useState<SortDir>('desc')
+  const [sortField, setSortField] = useState<SortField>('pickRank')
+  const [sortDir, setSortDir] = useState<SortDir>('asc')
 
   const handleSort = (field: SortField) => {
     if (sortField === field) {
       setSortDir(sortDir === 'asc' ? 'desc' : 'asc')
     } else {
       setSortField(field)
-      setSortDir('desc')
+      setSortDir(field === 'pickRank' ? 'asc' : 'desc')
     }
   }
 
@@ -61,12 +65,17 @@ export function ScreenerGrid({
       let aVal: any = a.score ?? 0
       let bVal: any = b.score ?? 0
 
-      if (sortField === 'symbol') {
+      if (sortField === 'pickRank') {
+        return sortDir === 'asc'
+          ? (a.pickRank ?? Infinity) - (b.pickRank ?? Infinity) || b.score - a.score
+          : (b.pickRank ?? Infinity) - (a.pickRank ?? Infinity) || a.score - b.score
+      } else if (sortField === 'symbol') {
         aVal = a.symbol
         bVal = b.symbol
-      } else if (sortField === 'mlRankScore') {
-         aVal = Number(a.raw?.ml_predicted_return ?? 0)
-         bVal = Number(b.raw?.ml_predicted_return ?? 0)
+      } else if (sortField === 'ret3m' || sortField === 'ret6m') {
+         const field = sortField === 'ret3m' ? 'ret_3m' : 'ret_6m'
+         aVal = Number(a.raw?.[field] ?? 0)
+         bVal = Number(b.raw?.[field] ?? 0)
       } else if (sortField === 'fScore') {
          aVal = Number(a.raw?.f_score ?? 0)
          bVal = Number(b.raw?.f_score ?? 0)
@@ -100,11 +109,14 @@ export function ScreenerGrid({
             <Database className="w-8 h-8 text-brand-primary" />
             Quantitative Screener
             <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-primary/15 border border-brand-primary/30 px-3 py-1 text-xs font-mono font-black uppercase tracking-widest text-brand-primary">
-              Top 100
+              Top 150
             </span>
           </h2>
           <p className="max-w-2xl text-sm leading-relaxed text-brand-text-dim">
-            Highest-conviction picks ranked by Nexus score — top 100 by institutional grade.
+            Momentum and growth candidates for a 3–12 month horizon. Quarterly earnings and margin trends contribute 25% of the pick score.
+          </p>
+          <p className="text-xs text-brand-text-dim">
+            Last stock sync {lastUpdated ? new Date(lastUpdated).toLocaleString() : 'pending'}
           </p>
         </div>
         <div className="flex items-center gap-4">
@@ -118,6 +130,23 @@ export function ScreenerGrid({
             />
             <Search className="w-4 h-4 text-brand-text-dim absolute right-3 top-2.5" />
           </div>
+          <button
+            type="button"
+            aria-pressed={shortlistOnly}
+            onClick={() => onToggleShortlist(!shortlistOnly)}
+            className="rounded-xl border border-brand-primary/30 px-3 py-2 text-xs font-mono text-brand-primary"
+          >
+            {shortlistOnly ? 'Show all ranked stocks' : 'Show shortlist only'}
+          </button>
+          <button
+            type="button"
+            aria-pressed={highReliabilityOnly}
+            onClick={() => onToggleReliability(!highReliabilityOnly)}
+            title="Fresh source data and data quality of at least 90%"
+            className={`rounded-xl border px-3 py-2 text-xs font-mono ${highReliabilityOnly ? 'border-brand-primary text-brand-primary' : 'border-brand-border text-brand-text-dim'}`}
+          >
+            High reliability
+          </button>
           <button
             type="button"
             onClick={onRetry}
@@ -143,12 +172,12 @@ export function ScreenerGrid({
       ) : isEmptyUniverse ? (
         <div className="text-center p-20 border border-dashed border-brand-border rounded-2xl">
            <Inbox className="h-8 w-8 mx-auto text-brand-text-dim mb-4" />
-           <p>No signals available.</p>
+           <p>{error ? "Signal feed unavailable." : "No signals available."}</p>
         </div>
       ) : isEmptySearch ? (
         <div className="text-center p-20 border border-dashed border-brand-border rounded-2xl">
            <Search className="h-8 w-8 mx-auto text-brand-text-dim mb-4" />
-           <p>No matches found for "{searchTerm}".</p>
+           <p>{searchTerm.trim() ? `No matches found for "${searchTerm}".` : highReliabilityOnly ? 'No fresh high-reliability signals.' : 'No shortlist candidates.'}</p>
         </div>
       ) : (
         <div className="premium-glass-card rounded-2xl overflow-hidden border border-brand-border/50">
@@ -156,18 +185,24 @@ export function ScreenerGrid({
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="bg-white/5 border-b border-brand-border/50 text-[10px] font-mono uppercase tracking-widest text-brand-text-dim">
-                  <th className="p-4 font-bold w-10 text-center">#</th>
+                  <th className="p-4 font-bold w-10 text-center cursor-pointer hover:text-white" onClick={() => handleSort('pickRank')}>Rank</th>
                   <th className="p-4 font-bold cursor-pointer hover:text-white" onClick={() => handleSort('symbol')}>
                     <div className="flex items-center gap-1">Ticker <ArrowUpDown className="w-3 h-3"/></div>
                   </th>
                   <th className="p-4 font-bold">Company</th>
                   <th className="p-4 font-bold">Sector</th>
+                  <th className="p-4 font-bold">Signal / freshness</th>
                   <th className="p-4 font-bold text-right cursor-pointer hover:text-white" onClick={() => handleSort('score')}>
                     <div className="flex items-center justify-end gap-1">Score <ArrowUpDown className="w-3 h-3"/></div>
                   </th>
-                  <th className="p-4 font-bold text-right cursor-pointer hover:text-white" onClick={() => handleSort('mlRankScore')}>
-                    <div className="flex items-center justify-end gap-1">ML Alpha <ArrowUpDown className="w-3 h-3"/></div>
+                  <th className="p-4 font-bold text-right cursor-pointer hover:text-white" onClick={() => handleSort('ret3m')}>
+                    <div className="flex items-center justify-end gap-1">3M <ArrowUpDown className="w-3 h-3"/></div>
                   </th>
+                  <th className="p-4 font-bold text-right cursor-pointer hover:text-white" onClick={() => handleSort('ret6m')}>
+                    <div className="flex items-center justify-end gap-1">6M <ArrowUpDown className="w-3 h-3"/></div>
+                  </th>
+                  <th className="p-4 font-bold text-right" title="Latest reported quarterly sales and PAT growth year over year">Sales / PAT YoY</th>
+                  <th className="p-4 font-bold text-right" title="Change in operating profit margin versus the same quarter last year">OPM change</th>
                   <th className="p-4 font-bold text-right cursor-pointer hover:text-white" onClick={() => handleSort('roe')}>
                     <div className="flex items-center justify-end gap-1">ROE <ArrowUpDown className="w-3 h-3"/></div>
                   </th>
@@ -185,7 +220,8 @@ export function ScreenerGrid({
               <tbody className="text-sm font-mono divide-y divide-brand-border/30">
                 <AnimatePresence>
                   {sortedSignals.map((sig, idx) => {
-                    const mlAlpha = Number(sig.raw?.ml_predicted_return ?? 0)
+                    const ret3 = sig.raw?.ret_3m
+                    const ret6 = sig.raw?.ret_6m
                     const fScore = (sig.raw?.f_score as number) ?? '-'
                     const marketCap = Number(sig.raw?.market_cap_cr ?? 0)
                     const roe = Number(sig.raw?.avg_roe_5y ?? 0)
@@ -199,14 +235,27 @@ export function ScreenerGrid({
                         exit={{ opacity: 0 }}
                         className="hover:bg-white/5 transition-colors"
                       >
-                        <td className="p-4 text-center text-brand-text-dim text-xs font-bold">{idx + 1}</td>
+                        <td className="p-4 text-center text-brand-text-dim text-xs font-bold">{sig.pickRank ?? idx + 1}</td>
                         <td className="p-4 font-bold text-brand-primary">{sig.symbol.replace('.NS', '')}</td>
                         <td className="p-4 text-brand-text truncate max-w-[200px]" title={sig.name}>{sig.name}</td>
                         <td className="p-4 text-brand-text-dim text-xs">{sig.sector}</td>
-                        <td className="p-4 text-right font-black">{sig.score?.toFixed(1) || '-'}</td>
-                        <td className="p-4 text-right text-brand-accent font-bold">
-                          {mlAlpha > 0 ? `+${mlAlpha.toFixed(1)}` : mlAlpha ? mlAlpha.toFixed(1) : '-'}
+                        <td className="p-4 text-xs" title={[sig.freshnessReason, ...(sig.pickReasons ?? [])].join(' · ')}>
+                          <div>{sig.action}</div>
+                          {sig.pickStatus && <div className="text-brand-accent">
+                            {sig.pickStatus === 'READY' ? 'Screen passed' : sig.pickStatus === 'WATCH' ? 'Research candidate' : 'Outside screen'}
+                            {sig.pickScore != null && ` · ${sig.pickScore.toFixed(1)}`}
+                          </div>}
+                          <div className={sig.buyEligible ? 'text-brand-text-dim' : 'text-brand-rose'}>
+                            {sig.freshnessStatus}{sig.freshnessAgeDays != null ? ` · ${sig.freshnessAgeDays}d` : ''}
+                          </div>
                         </td>
+                        <td className="p-4 text-right font-black">{sig.score?.toFixed(1) || '-'}</td>
+                        <td className="p-4 text-right font-bold">{typeof ret3 === 'number' ? `${(ret3 * 100).toFixed(1)}%` : '-'}</td>
+                        <td className="p-4 text-right font-bold">{typeof ret6 === 'number' ? `${(ret6 * 100).toFixed(1)}%` : '-'}</td>
+                        <td className="p-4 text-right text-brand-text-dim whitespace-nowrap" title={sig.raw.quarter_end ?? undefined}>
+                          {sig.raw.quarterly_source && sig.raw.quarterly_sales_yoy != null ? `${sig.raw.quarterly_sales_yoy.toFixed(1)}%` : '—'} / {sig.raw.quarterly_source && sig.raw.earnings_velocity_yoy != null ? `${sig.raw.earnings_velocity_yoy.toFixed(1)}%` : '—'}
+                        </td>
+                        <td className="p-4 text-right text-brand-text-dim whitespace-nowrap">{sig.raw.quarterly_operating_margin_delta != null ? `${sig.raw.quarterly_operating_margin_delta.toFixed(1)} pp` : '—'}</td>
                         <td className="p-4 text-right text-brand-text-dim">{roe ? `${roe.toFixed(1)}%` : '-'}</td>
                         <td className="p-4 text-right text-brand-text-dim">{pe ? pe.toFixed(1) : '-'}</td>
                         <td className="p-4 text-right text-brand-text-dim">{fScore}</td>

@@ -40,7 +40,6 @@ import pandas as pd
 import modules.scoring.ml_score as hs
 from core.observability.logger import get_logger
 from modules.data_layer.db_utils import get_db_connection
-from modules.pit_auditor import sanitize
 
 logger = get_logger("ops.ablation_score_feature")
 
@@ -78,24 +77,9 @@ def load_training_frame() -> tuple[pd.DataFrame, pd.DataFrame]:
     """Returns (train_only, holdout_only), identical to the production
     training pipeline's data prep (PIT extraction -> sanitize -> forward
     returns -> holdout split)."""
-    with get_db_connection("stocks.db") as conn:
-        raw_df = pd.read_sql(
-            """
-            SELECT symbol, as_of_date,
-                   source_updated_at AS report_date,
-                   price             AS pit_price,
-                   score, sales_cagr_5y, avg_roe_5y, pe_ratio,
-                   debt_equity, cfo_pat_ratio, market_cap_cr,
-                   ret_1m, ret_3m, ret_6m,
-                   vol_breakout, dist_from_52w_high, roce
-            FROM fundamentals_pit
-            """,
-            conn,
-        )
-    df = sanitize(raw_df)
-    if df.empty and not raw_df.empty:
-        logger.warning("PIT Auditor quarantined all rows — using raw fallback")
-        df = raw_df
+    from modules.target_engineering import load_pit_with_features
+
+    df = load_pit_with_features()
 
     if len(df) < 20:
         raise SystemExit(
@@ -110,12 +94,9 @@ def load_training_frame() -> tuple[pd.DataFrame, pd.DataFrame]:
             "Ablation requires real historical data, not synthetic labels."
         )
 
-    try:
-        from modules.holdout import split_holdout
-        train_only, holdout_only = split_holdout(train_df)
-    except Exception as exc:
-        logger.warning("Holdout split failed — using all data", error=str(exc))
-        train_only, holdout_only = train_df, pd.DataFrame()
+    from modules.holdout import split_holdout
+
+    train_only, holdout_only = split_holdout(train_df)
 
     return train_only, holdout_only
 

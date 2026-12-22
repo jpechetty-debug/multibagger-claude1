@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -25,10 +26,24 @@ _log = get_logger("db.engine")
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SQLITE_PATH = (PROJECT_ROOT / "runtime" / "stocks.db").resolve()
 DEFAULT_SQLITE_PATH.parent.mkdir(parents=True, exist_ok=True)
-DATABASE_URL = os.getenv(
+
+
+def _normalize_database_url(raw_url: str) -> str:
+    """Anchor file-based SQLite URLs before consumers resolve the database path."""
+    url = make_url(raw_url)
+    if url.get_backend_name() != "sqlite" or not url.database or url.database == ":memory:":
+        return raw_url
+    if url.database.startswith("file:") or Path(url.database).is_absolute():
+        return raw_url
+    relative = Path(url.database)
+    base = DEFAULT_SQLITE_PATH.parent if len(relative.parts) == 1 else PROJECT_ROOT
+    return url.set(database=(base / relative).resolve().as_posix()).render_as_string(hide_password=False)
+
+
+DATABASE_URL = _normalize_database_url(os.getenv(
     "DATABASE_URL",
     f"sqlite:///{DEFAULT_SQLITE_PATH.as_posix()}",
-)
+))
 IS_SQLITE = DATABASE_URL.startswith("sqlite")
 
 

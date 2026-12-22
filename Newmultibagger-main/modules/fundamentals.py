@@ -556,14 +556,14 @@ def _earnings_inflection_from_quarters(data: dict) -> dict:
         score += 1
     if npm is not None and npm_ago is not None and npm > npm_ago:
         score += 1
-    # A shrinking loss is not earnings acceleration.
-    profitable = npm is None or npm > 0
-    return {"score": score, "status": profitable and score >= 3}
+    # A turnaround, missing margin, or declining profit needs further evidence.
+    profitable_growth = npm is not None and npm > 0 and pat is not None and pat > 0 and sales is not None and sales > 0
+    return {"score": score, "status": profitable_growth and score >= 3}
 
 
 def _earnings_inflection_from_dict(data: dict) -> dict:
     """Compute earnings inflection from pre-computed data."""
-    if data.get("Qtr_PAT_YoY%") is not None:
+    if data.get("Quarterly_Source") or data.get("Qtr_PAT_YoY%") is not None:
         return _earnings_inflection_from_quarters(data)
     score = 0
     eps_growth = _safe_float(data.get("EPS_Growth%") or data.get("eps_growth"), 0)

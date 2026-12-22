@@ -5,6 +5,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useRef,
   useState,
 } from 'react'
 import { Header } from './components/layout/Header'
@@ -45,41 +46,56 @@ export default function App() {
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [regimeError, setRegimeError] = useState<string | null>(null)
+  const requestSequence = useRef(0)
+  const hasStockData = useRef(false)
   const [searchTerm, setSearchTerm] = useState('')
   const [lastUpdated, setLastUpdated] = useState<string | null>(null)
   const [highReliabilityOnly, setHighReliabilityOnly] = useState(false)
+  const [shortlistOnly, setShortlistOnly] = useState(true)
 
   const deferredSearchTerm = useDeferredValue(searchTerm)
   const normalizedSearchTerm = deferredSearchTerm.trim().toLowerCase()
 
   const loadData = useCallback(async (mode: 'initial' | 'refresh' = 'refresh') => {
-    if (mode === 'initial') {
+    const requestId = ++requestSequence.current
+    const isCurrent = () => requestId === requestSequence.current
+    if (mode === 'initial' && !hasStockData.current) {
       setLoading(true)
     } else {
       setRefreshing(true)
     }
 
-    try {
-      const [stockData, regimeData] = await Promise.all([
-        api.getStocks(),
-        api.getRegime(),
-      ])
-
+    const stockRequest = api.getStocks().then((stockData) => {
+      if (!isCurrent()) return
+      hasStockData.current = true
       startTransition(() => {
         setSignals(stockData)
-        setRegime(regimeData)
         setErrorMessage(null)
         setLastUpdated(new Date().toISOString())
       })
-    } catch (error) {
-      setErrorMessage(getApiErrorMessage(error))
-    } finally {
-      if (mode === 'initial') {
+    }).catch((error) => {
+      if (isCurrent()) setErrorMessage(getApiErrorMessage(error))
+    }).finally(() => {
+      if (isCurrent()) {
         setLoading(false)
-      } else {
         setRefreshing(false)
       }
-    }
+    })
+
+    const regimeRequest = api.getRegime().then((regimeData) => {
+      if (!isCurrent()) return
+      setRegime(previous =>
+        regimeData.stale && !regimeData.timestamp && !regimeData.isForced && previous
+          ? previous
+          : regimeData
+      )
+      setRegimeError(regimeData.error || (regimeData.stale ? 'Regime data is stale' : null))
+    }).catch((error) => {
+      if (isCurrent()) setRegimeError(getApiErrorMessage(error))
+    })
+
+    await Promise.allSettled([stockRequest, regimeRequest])
   }, [])
 
   useEffect(() => {
@@ -88,13 +104,16 @@ export default function App() {
       void loadData('refresh')
     }, 30000)
 
-    return () => clearInterval(interval)
+    return () => {
+      ++requestSequence.current
+      clearInterval(interval)
+    }
   }, [loadData])
 
-  // Always show Top 150 by score; search/filter applies within that universe.
+  // Honor the server's whole-universe momentum-growth ranking.
   const TOP_N = 150
   const top150 = [...signals]
-    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0))
+    .sort((a, b) => (a.pickRank ?? Infinity) - (b.pickRank ?? Infinity) || b.score - a.score)
     .slice(0, TOP_N)
 
   const filteredSignals = top150.filter((signal) => {
@@ -104,16 +123,17 @@ export default function App() {
         signal.sector.toLowerCase().includes(normalizedSearchTerm)
       : true
 
-    const matchesReliability = highReliabilityOnly ? signal.dataQuality >= 90 : true
+    const matchesReliability = highReliabilityOnly ? signal.dataQuality >= 90 && signal.freshnessStatus === 'FRESH' : true
 
-    return matchesSearch && matchesReliability
+    const matchesShortlist = !shortlistOnly || signal.pickStatus == null || signal.pickStatus !== 'OUTSIDE_SCREEN'
+    return matchesSearch && matchesReliability && matchesShortlist
   })
 
   return (
     <div className="min-h-screen bg-brand-bg text-brand-text font-sans selection:bg-brand-primary/30 selection:text-brand-primary grainy">
       {regime?.regime === 'BLACK' && (
         <div className="hazard-pattern border-b-2 border-brand-rose p-2 text-center text-[10px] font-black uppercase tracking-[0.2em] text-brand-rose animate-pulse">
-          CRITICAL VOLATILITY: Market halted by Risk Governor (VIX {regime.vix})
+          {regimeError || regime.stale ? 'Last reported critical volatility' : 'CRITICAL VOLATILITY: Market halted by Risk Governor'} (VIX {regime.vix})
         </div>
       )}
 
@@ -121,8 +141,9 @@ export default function App() {
         regime={regime?.regime}
         acceleration={regime?.momentumAccel ?? 0}
         isForced={regime?.isForced ?? false}
-        isStale={regime?.stale ?? false}
-        lastUpdated={regime?.timestamp || lastUpdated}
+        isStale={Boolean(regime?.stale || regimeError)}
+        lastUpdated={regime?.timestamp || null}
+        error={regimeError}
       />
 
       <Routes>
@@ -141,6 +162,8 @@ export default function App() {
                 onSearch={setSearchTerm}
                 highReliabilityOnly={highReliabilityOnly}
                 onToggleReliability={setHighReliabilityOnly}
+                shortlistOnly={shortlistOnly}
+                onToggleShortlist={setShortlistOnly}
               />
             )}
             {activeTab === 'Screener' && (
@@ -156,6 +179,8 @@ export default function App() {
                 onSearch={setSearchTerm}
                 highReliabilityOnly={highReliabilityOnly}
                 onToggleReliability={setHighReliabilityOnly}
+                shortlistOnly={shortlistOnly}
+                onToggleShortlist={setShortlistOnly}
               />
             )}
             {activeTab === 'Swing Trades' && (

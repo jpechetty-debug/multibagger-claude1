@@ -44,6 +44,11 @@ describe('api contract normalization', () => {
       ret_1m: 8.4,
       conviction_score: 77,
       as_of_date: '2026-04-02',
+      signal_action: 'BUY',
+      buy_eligible: true,
+      freshness_status: 'FRESH',
+      freshness_age_days: 2,
+      freshness_reason: 'Source data within 90-day BUY window',
     }
 
     expect(normalizeStockRecord(record)).toEqual(
@@ -57,8 +62,34 @@ describe('api contract normalization', () => {
         sector: 'Technology',
         convictionScore: 77,
         asOfDate: '2026-04-02',
+        buyEligible: true,
+        freshnessStatus: 'FRESH',
+        freshnessAgeDays: 2,
       }),
     )
+  })
+
+  it.each(['BUY', 'Strong Buy (Elite)', null])('uses server eligibility for %s and fails closed for legacy data', (rating) => {
+    const record: BackendStockRecord = {
+      symbol: 'TEST.NS', score: 95, rating, as_of_date: '2099-01-01',
+    }
+    expect(normalizeStockRecord(record).action).toBe('WATCH')
+    expect(normalizeStockRecord({ ...record, buy_eligible: false, signal_action: 'WATCH',
+      freshness_status: 'UNKNOWN', freshness_reason: 'Source date is in the future' })).toMatchObject({
+      action: 'WATCH', freshnessStatus: 'UNKNOWN', buyEligible: false,
+      freshnessReason: 'Source date is in the future',
+    })
+    expect(normalizeStockRecord({ ...record, as_of_date: '2026-01-01', buy_eligible: true,
+      signal_action: 'BUY', freshness_status: 'STALE', freshness_age_days: 90
+    }).action).toBe('BUY')
+  })
+
+  it('keeps an explicitly unknown source date unknown even when the capture date exists', () => {
+    expect(normalizeStockRecord({
+      symbol: 'TEST.NS', score: 95, rating: 'Buy', as_of_date: '2026-12-21',
+      freshness_source_date: null, freshness_status: 'UNKNOWN', buy_eligible: false,
+      freshness_reason: 'Fundamental source or report date missing',
+    })).toMatchObject({ action: 'WATCH', asOfDate: null, freshnessStatus: 'UNKNOWN' })
   })
 
   it('normalizes legacy mixed-case stock records and keeps explicit ratings', () => {

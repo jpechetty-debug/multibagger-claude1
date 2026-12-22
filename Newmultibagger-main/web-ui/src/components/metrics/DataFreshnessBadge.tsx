@@ -38,18 +38,34 @@ const STATUS_CONFIG = {
 export function DataFreshnessBadge() {
   const [data, setData] = useState<DataFreshnessResponse | null>(null)
   const [showTooltip, setShowTooltip] = useState(false)
+  const [unavailable, setUnavailable] = useState(false)
+  const [lastSync, setLastSync] = useState<string | null>(null)
 
   useEffect(() => {
-    api.getDataFreshness().then(setData).catch(() => {})
-    const interval = setInterval(() => {
-      api.getDataFreshness().then(setData).catch(() => {})
-    }, 60_000)
-    return () => clearInterval(interval)
+    let cancelled = false
+    const refresh = async () => {
+      try {
+        const result = await api.getDataFreshness()
+        if (cancelled) return
+        if (!result || result.available === false) {
+          setUnavailable(true)
+          return
+        }
+        setData(result)
+        setLastSync(new Date().toISOString())
+        setUnavailable(false)
+      } catch {
+        if (!cancelled) setUnavailable(true)
+      }
+    }
+    void refresh()
+    const interval = setInterval(() => void refresh(), 60_000)
+    return () => { cancelled = true; clearInterval(interval) }
   }, [])
 
-  if (!data) return null
+  if (!data && !unavailable) return null
 
-  const config = STATUS_CONFIG[data.status] ?? STATUS_CONFIG.UNKNOWN
+  const config = STATUS_CONFIG[unavailable ? 'UNKNOWN' : data?.status ?? 'UNKNOWN']
   const Icon = config.icon
 
   return (
@@ -57,18 +73,26 @@ export function DataFreshnessBadge() {
       className="relative"
       onMouseEnter={() => setShowTooltip(true)}
       onMouseLeave={() => setShowTooltip(false)}
+      onFocus={() => setShowTooltip(true)}
+      onBlur={() => setShowTooltip(false)}
     >
       <motion.div
         layout
+        tabIndex={0}
+        role="status"
+        title={unavailable ? "Freshness service unavailable" : data?.alert_message ?? undefined}
         className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[10px] font-mono font-black uppercase tracking-[0.1em] cursor-help transition-all duration-300 ${config.bg} ${config.color}`}
       >
         <Icon className={`h-3 w-3 ${config.pulse ? 'animate-pulse' : ''}`} />
-        {config.label}
-        <span className="opacity-40 font-normal">[{data.age_days}D]</span>
+        {unavailable ? 'Freshness unavailable' : config.label}
+        {!unavailable && data?.age_days != null && (
+          <span className="opacity-40 font-normal">[{data.age_days}D]</span>
+        )}
+        {!unavailable && data?.alert_message && <AlertTriangle className="h-3 w-3 text-brand-rose" aria-label="Coverage alert" />}
       </motion.div>
 
       <AnimatePresence>
-        {showTooltip && (
+        {showTooltip && data && (
           <motion.div 
             initial={{ opacity: 0, y: 10, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -85,12 +109,12 @@ export function DataFreshnessBadge() {
 
             <div className="space-y-3">
               <div className="flex justify-between items-center">
-                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Latest Snapshot</span>
+                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Latest quarterly source</span>
                 <span className="text-xs font-mono text-white font-bold">{data.latest_as_of_date ?? 'N/A'}</span>
               </div>
               
               <div className="flex justify-between items-center">
-                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Data Integrity</span>
+                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Complete active records</span>
                 <div className="flex items-center gap-2">
                    <div className="w-16 h-1 bg-white/5 rounded-full overflow-hidden">
                      <div className="h-full bg-brand-accent" style={{ width: `${data.data_quality}%` }} />
@@ -100,7 +124,7 @@ export function DataFreshnessBadge() {
               </div>
 
               <div className="pt-3 pb-2 border-t border-white/5">
-                <div className="text-[9px] text-brand-text-dim font-black uppercase tracking-[0.2em] mb-3">Universe Breakdown</div>
+                <div className="text-[9px] text-brand-text-dim font-black uppercase tracking-[0.2em] mb-3">Active universe coverage</div>
                 <div className="grid grid-cols-4 gap-2">
                   <div className="text-center">
                     <div className="text-[8px] text-brand-text-dim mb-1 uppercase">Fresh</div>
@@ -122,24 +146,49 @@ export function DataFreshnessBadge() {
               </div>
 
               <div className="flex justify-between items-center pt-2">
-                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Scheduled Scan</span>
+                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Latest Scan</span>
                 <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${data.scheduled_refresh.status === 'recent' ? 'bg-brand-accent/10 text-brand-accent' : 'bg-brand-rose/10 text-brand-rose'}`}>
                   {data.scheduled_refresh.status}
                 </span>
               </div>
+              {data.scheduled_refresh.job_progress && (
+                <p className="text-[10px] text-brand-text-dim">
+                  {data.scheduled_refresh.job_progress.succeeded}/{data.scheduled_refresh.job_progress.total ?? '—'} successful
+                  {' · '}{data.scheduled_refresh.job_progress.failed} failed
+                </p>
+              )}
             </div>
 
-            {data.status === 'EXPIRED' && (
-              <motion.div 
-                initial={{ opacity: 0, x: -10 }}
-                animate={{ opacity: 1, x: 0 }}
-                className="mt-4 p-3 rounded-xl bg-brand-rose/10 border border-brand-rose/20 text-[9px] text-brand-rose font-bold leading-relaxed flex gap-2"
-              >
-                <AlertTriangle className="w-4 h-4 shrink-0" />
-                <span>BUY SIGNALS BLOCKED DUE TO DATA EXPIRATION. RE-RUN SCANNER IMMEDIATELY.</span>
-              </motion.div>
+            <p className="mt-3 text-[10px] text-brand-text-dim">
+              {data.universe_counts.observed ?? data.universe_counts.total}/{data.universe_counts.total} symbols observed
+              {data.universe_counts.missing != null && ` · ${data.universe_counts.missing} missing`}
+            </p>
+            {data.universe_counts.missing != null && data.universe_counts.incomplete > data.universe_counts.missing && (
+              <p className="text-[10px] text-brand-text-dim">
+                {data.universe_counts.incomplete - data.universe_counts.missing} observed with incomplete data
+              </p>
             )}
-            
+            {data.fresh_max_days != null && data.stale_max_days != null && (
+              <p className="text-[10px] text-brand-text-dim">
+                Quarterly freshness: fresh ≤{data.fresh_max_days} days · expires &gt;{data.stale_max_days} days
+              </p>
+            )}
+            {data.universe_counts.buy_eligible != null && (
+              <p className="text-[10px] text-brand-text-dim">
+                {data.universe_counts.buy_eligible} BUY-eligible by fundamental freshness
+                {data.buy_block_age_days != null && ` (≤${data.buy_block_age_days} days)`}
+              </p>
+            )}
+            {data.alert_message && (
+              <p className="mt-3 rounded-xl bg-brand-rose/10 p-3 text-[10px] text-brand-rose">
+                {data.alert_message}
+              </p>
+            )}
+            {unavailable && (
+              <p className="mt-3 text-[10px] text-brand-rose">
+                Last successful freshness check {lastSync ? new Date(lastSync).toLocaleString() : 'unavailable'}
+              </p>
+            )}
             <div className="mt-4 pt-3 border-t border-white/5 flex items-center gap-2 text-[8px] text-brand-text-dim font-bold uppercase italic">
               <Info className="w-3 h-3" />
               Source: {data.source}

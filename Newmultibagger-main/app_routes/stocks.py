@@ -1,4 +1,5 @@
-from datetime import datetime
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -9,6 +10,8 @@ from app_routes.contracts import MultibaggerOut
 from core.observability.logger import get_logger
 from db.db_core import db_engine
 from db.db_core import get_db_connection as get_sqla_connection
+from db.date_utils import strict_normalize_date
+from modules.adapters.nse_pledge import verified_pledge
 from modules.cache import (
     CACHE_AUDIT_TTL,
     CACHE_FUNDAMENTALS,
@@ -23,7 +26,9 @@ from modules.connections import (
     _run_sqlite_write_with_retry,
 )
 from modules.data_layer.data_utils import _json_safe_clean
+from modules.data_layer.data_freshness import stock_signal_fields
 from modules.dependencies import _read_records
+from modules.pick_selection import rank_current_picks
 from modules.rate_limit import limiter
 from modules.retry_utils import run_with_exponential_backoff
 
@@ -126,8 +131,10 @@ def _trust_gate_record(record: dict) -> dict | None:
     if any(token in flag for flag in flags for token in _SEVERE_GOVERNANCE_FLAG_TOKENS):
         reasons.append("SEVERE_GOVERNANCE_FLAG")
 
-    pledge = _as_float(record.get("pledge_pct"), 0.0) or 0.0
-    if pledge > 0.0:
+    pledge = verified_pledge(record, datetime.now(ZoneInfo("Asia/Kolkata")).date())
+    if pledge is None:
+        reasons.append("PROMOTER_PLEDGE_NOT_AVAILABLE")
+    elif pledge != 0.0:
         reasons.append("PROMOTER_PLEDGE_PRESENT")
 
     liq_score, liq_reason = _liquidity_score(record)
@@ -166,6 +173,10 @@ async def get_multibaggers(request: Request, as_of_date: str | None = None):
 
         if as_of_date:
             from db.repository import load_fundamentals_universe_as_of
+            try:
+                reference = date.fromisoformat(strict_normalize_date(as_of_date))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail="Invalid as_of_date") from exc
 
             def _read_as_of_records():
                 df, snapshot_date = load_fundamentals_universe_as_of(as_of_date)
@@ -174,21 +185,22 @@ async def get_multibaggers(request: Request, as_of_date: str | None = None):
                 df = df.replace([np.inf, -np.inf], np.nan).replace({np.nan: None})
                 records = df.to_dict(orient="records")
                 for record in records:
+                    record.update(stock_signal_fields(record, reference_date=reference, historical=True))
                     if not record.get("as_of_date"):
                         record["as_of_date"] = snapshot_date
                 return records
 
             return await _run_blocking(_read_as_of_records)
 
-        # Vectorized DuckDB Sorting — with SQLite fallback when extension unavailable
-        # UI displays Top 150 only; limiting here avoids serialising unused rows.
+        # Screen the whole universe before the display limit. A raw-score limit
+        # can exclude better momentum-growth candidates before evaluation.
         _TOP_N = 150
 
         def _run_duckdb_sort():
             import json
             try:
                 df = duck_conn.execute(
-                    f"SELECT * FROM sqlite_db.multibaggers ORDER BY CAST(score AS DOUBLE) DESC, CAST(rs_rating AS DOUBLE) DESC, CAST(market_cap_cr AS DOUBLE) DESC LIMIT {_TOP_N}"
+                    "SELECT * FROM sqlite_db.multibaggers"
                 ).df()
             except Exception:
                 # DuckDB sqlite extension unavailable (CI / sandboxed) — fall back to plain SQLite
@@ -198,19 +210,24 @@ async def get_multibaggers(request: Request, as_of_date: str | None = None):
 
                 from db.db_core import DB_PATH
                 conn = sqlite3.connect(DB_PATH)
-                df = _pd.read_sql(f"SELECT * FROM multibaggers ORDER BY score DESC LIMIT {_TOP_N}", conn)
-                conn.close()
+                try:
+                    df = _pd.read_sql("SELECT * FROM multibaggers", conn)
+                finally:
+                    conn.close()
             if df.empty:
                 return []
             df = df.replace([np.inf, -np.inf], np.nan).replace({np.nan: None})
-            return json.loads(df.to_json(orient="records", double_precision=2))
+            return json.loads(df.to_json(orient="records", double_precision=10, date_format="iso"))
 
         records = await _run_blocking(_run_duckdb_sort)
 
         if not records:
             return []
 
-        return _json_safe_clean(records)
+        ranked = await _run_blocking(lambda: rank_current_picks(records))
+        return _json_safe_clean(ranked[:_TOP_N])
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch stocks: {e}") from e
 
@@ -233,10 +250,10 @@ async def get_multibagger_hunt(request: Request):
               AND CAST(debt_equity AS DOUBLE) <= 0.5
               AND CAST(cfo_pat_ratio AS DOUBLE) >= 0.80
               AND CAST(promoter_holding AS DOUBLE) >= 50.0
-              AND (CAST(pledge_pct AS DOUBLE) = 0.0 OR pledge_pct IS NULL)
+              AND CAST(pledge_pct AS DOUBLE) = 0.0
               AND (CAST(piotroski_score AS DOUBLE) >= 6 OR (piotroski_score IS NULL AND CAST(f_score AS DOUBLE) >= 6))
               AND CAST(market_cap_cr AS DOUBLE) <= 5000
-            ORDER BY CAST(ml_rank_score AS DOUBLE) DESC, CAST(score AS DOUBLE) DESC
+            ORDER BY CAST(score AS DOUBLE) DESC, symbol ASC
         """
 
         def _run_duckdb_query():
@@ -250,7 +267,7 @@ async def get_multibagger_hunt(request: Request):
             import numpy as np
 
             df = df.replace([np.inf, -np.inf], np.nan).replace({np.nan: None})
-            return json.loads(df.to_json(orient="records", double_precision=2))
+            return json.loads(df.to_json(orient="records", double_precision=2, date_format="iso"))
 
         records = await _run_blocking(_run_duckdb_query)
         records = _apply_multibagger_trust_gate(records)
@@ -258,6 +275,8 @@ async def get_multibagger_hunt(request: Request):
         if not records:
             return []
 
+        for record in records:
+            record.update(stock_signal_fields(record))
         return _json_safe_clean(records)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to fetch multibagger hunt: {e}") from e

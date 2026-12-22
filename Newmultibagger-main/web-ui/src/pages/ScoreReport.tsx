@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowLeft, BarChart3, AlertTriangle, CheckCircle } from 'lucide-react'
 import { motion } from 'framer-motion'
-import { api } from '../lib/api'
+import { api, getApiErrorMessage } from '../lib/api'
 import type { ScoreDistributionResponse, CalibrationReportResponse } from '../lib/contracts'
 import { ProviderHealthPanel } from '../components/metrics/ProviderHealthPanel'
 import { ScoreReportSkeleton } from '../components/ui/Skeleton'
@@ -11,19 +11,26 @@ export function ScoreReport() {
   const [dist, setDist] = useState<ScoreDistributionResponse | null>(null)
   const [calibration, setCalibration] = useState<CalibrationReportResponse | null>(null)
   const [loading, setLoading] = useState(true)
+  const [distributionError, setDistributionError] = useState<string | null>(null)
+  const [calibrationError, setCalibrationError] = useState<string | null>(null)
 
   useEffect(() => {
+    let cancelled = false
     setLoading(true)
-    Promise.all([
-      api.getScoreDistribution(),
-      api.getCalibrationReport(),
-    ])
-      .then(([d, c]) => {
-        setDist(d)
-        setCalibration(c)
-      })
-      .catch(() => {})
-      .finally(() => setLoading(false))
+    const distribution = api.getScoreDistribution().then(data => {
+      if (!cancelled) setDist(data)
+    }).catch(err => {
+      if (!cancelled) setDistributionError(getApiErrorMessage(err))
+    })
+    const calibrationRequest = api.getCalibrationReport().then(data => {
+      if (!cancelled) setCalibration(data)
+    }).catch(err => {
+      if (!cancelled) setCalibrationError(getApiErrorMessage(err))
+    })
+    void Promise.allSettled([distribution, calibrationRequest]).then(() => {
+      if (!cancelled) setLoading(false)
+    })
+    return () => { cancelled = true }
   }, [])
 
   if (loading) {
@@ -55,6 +62,12 @@ export function ScoreReport() {
         </p>
       </div>
 
+      {(distributionError || calibrationError) && (
+        <div role="status" className="mb-4 rounded-lg border border-brand-rose/20 bg-brand-rose/5 p-3 text-sm text-brand-rose">
+          {distributionError && <p>Score distribution unavailable · {distributionError}</p>}
+          {calibrationError && <p>Calibration report unavailable · {calibrationError}</p>}
+        </div>
+      )}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-8">
         {/* Left: Distribution + Stats */}
         <div className="xl:col-span-2 space-y-8">

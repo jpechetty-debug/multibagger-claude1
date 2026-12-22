@@ -5,8 +5,11 @@ Redis Cache layer for Sovereign workers with in-memory fallback.
 from __future__ import annotations
 
 import json
+import hashlib
 import os
+import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from core.observability.logger import get_logger
@@ -17,16 +20,22 @@ logger = get_logger("sovereign.worker.cache")
 class RedisCache:
     """Redis cache with local memory fallback."""
 
-    def __init__(self, redis_url: str | None = None) -> None:
+    def __init__(self, redis_url: str | None = None, *, use_redis: bool = True) -> None:
         self.redis_url = redis_url or os.getenv("REDIS_URL", "redis://localhost:6379/0")
         self._client: Any = None
-        self._memory_store: dict[str, tuple[Any, float | None]] = {}
-        self._init_client()
+        self._memory_store: OrderedDict[str, tuple[str, float | None]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._max_entries = max(1, int(os.getenv("SCORE_CACHE_MAX_ENTRIES", "4096")))
+        if use_redis:
+            self._init_client()
 
     def _init_client(self) -> None:
         try:
             import redis
-            self._client = redis.Redis.from_url(self.redis_url, decode_responses=True)
+            self._client = redis.Redis.from_url(
+                self.redis_url, decode_responses=True,
+                socket_connect_timeout=2, socket_timeout=2,
+            )
             self._client.ping()
         except Exception as e:
             logger.warning("redis.unavailable_using_memory_fallback", error=str(e))
@@ -43,17 +52,19 @@ class RedisCache:
                 logger.warning("redis.get_failed", key=key, error=str(e))
 
         # Memory fallback
-        if key in self._memory_store:
-            val, expiry = self._memory_store[key]
-            if expiry is None or time.time() < expiry:
-                return val
-            del self._memory_store[key]
+        with self._lock:
+            if key in self._memory_store:
+                val, expiry = self._memory_store[key]
+                if expiry is None or time.monotonic() < expiry:
+                    self._memory_store.move_to_end(key)
+                    return json.loads(val)
+                del self._memory_store[key]
         return None
 
     def set(self, key: str, value: Any, ttl: int | None = None) -> None:
+        serialized = json.dumps(value, allow_nan=False, sort_keys=True)
         if self._client is not None:
             try:
-                serialized = json.dumps(value)
                 if ttl:
                     self._client.setex(key, ttl, serialized)
                 else:
@@ -62,8 +73,12 @@ class RedisCache:
             except Exception as e:
                 logger.warning("redis.set_failed", key=key, error=str(e))
 
-        expiry = time.time() + ttl if ttl else None
-        self._memory_store[key] = (value, expiry)
+        expiry = time.monotonic() + ttl if ttl else None
+        with self._lock:
+            self._memory_store[key] = (serialized, expiry)
+            self._memory_store.move_to_end(key)
+            while len(self._memory_store) > self._max_entries:
+                self._memory_store.popitem(last=False)
 
     def delete(self, key: str) -> None:
         if self._client is not None:
@@ -71,13 +86,23 @@ class RedisCache:
                 self._client.delete(key)
             except Exception:
                 pass
-        self._memory_store.pop(key, None)
+        with self._lock:
+            self._memory_store.pop(key, None)
 
-    def get_stock_score(self, symbol: str) -> dict | None:
-        return self.get(f"stock_score:{symbol.upper()}")
+    @staticmethod
+    def _score_key(symbol: str, regime: str, snapshot_id: str, scoring_version: str) -> str:
+        from modules.symbol_utils import canonical_symbol
 
-    def cache_stock_score(self, symbol: str, data: dict, ttl: int = 3600) -> None:
-        self.set(f"stock_score:{symbol.upper()}", data, ttl=ttl)
+        dimensions = [canonical_symbol(symbol), regime.strip().upper(), snapshot_id, scoring_version]
+        digest = hashlib.sha256(json.dumps(dimensions).encode()).hexdigest()
+        return f"stock_score:v2:{digest}"
+
+    def get_stock_score(self, symbol: str, *, regime: str, snapshot_id: str, scoring_version: str) -> dict | None:
+        return self.get(self._score_key(symbol, regime, snapshot_id, scoring_version))
+
+    def cache_stock_score(self, symbol: str, data: dict, *, regime: str, snapshot_id: str,
+                          scoring_version: str, ttl: int = 3600) -> None:
+        self.set(self._score_key(symbol, regime, snapshot_id, scoring_version), data, ttl=ttl)
 
     def get_regime(self) -> dict | None:
         return self.get("market_regime")
@@ -86,4 +111,4 @@ class RedisCache:
         self.set("market_regime", data, ttl=ttl)
 
 
-cache = RedisCache()
+cache = RedisCache(use_redis=os.getenv("TASK_BUS_MODE", "asyncio").strip().lower() == "celery")

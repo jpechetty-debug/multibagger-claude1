@@ -131,23 +131,39 @@ def _safe_div(num: float, den: float, default: float = 0.0) -> float:
 # PIT helper — fetch quarterly series for a symbol/metric
 # ---------------------------------------------------------------------------
 
-def _pit_series(symbol: str, metric: str, limit: int = 8) -> list[float]:
+def _pit_series(symbol: str, metric: str, limit: int = 8, *, as_of_date=None) -> list[float]:
     """Fetch recent PIT values (newest first) for a symbol/metric pair."""
     try:
         from modules.data_layer.db_utils import get_db_connection
 
         clean = symbol.replace(".NS", "").replace(".BO", "")
-        with get_db_connection("pit_store.db") as conn:
+        from contextlib import closing
+
+        cutoff = pd.Timestamp(as_of_date).strftime("%Y-%m-%d") if pd.notna(as_of_date) else None
+        with closing(get_db_connection("pit_store.db")) as conn:
             cur = conn.cursor()
+            # Each quarterly report contributes its most recent revision available
+            # at the decision date. Price observations have no fiscal report date.
             cur.execute(
                 """
-                SELECT value FROM pit_data
-                WHERE symbol = ? AND metric_name = ?
-                ORDER BY as_of_date DESC LIMIT ?
+                WITH eligible AS (
+                    SELECT value, as_of_date, report_date,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY CASE WHEN report_date IS NULL OR report_date = ''
+                                                 THEN as_of_date ELSE report_date END
+                               ORDER BY as_of_date DESC
+                           ) AS revision
+                    FROM pit_data
+                    WHERE symbol = ? AND metric_name = ?
+                      AND (? IS NULL OR (DATE(as_of_date) <= ?
+                           AND (metric_name = 'price' OR DATE(report_date) <= ?)))
+                )
+                SELECT value FROM eligible WHERE revision = 1
+                ORDER BY COALESCE(NULLIF(report_date, ''), as_of_date) DESC LIMIT ?
                 """,
-                (clean, metric, limit),
+                (clean, metric, cutoff, cutoff, cutoff, limit),
             )
-            return [float(r[0]) for r in cur.fetchall() if r[0] is not None]
+            return [float(r[0]) for r in cur.fetchall() if r[0] is not None and math.isfinite(float(r[0]))]
     except Exception:
         return []
 
@@ -183,12 +199,12 @@ def _compute_expansion(values: list[float], periods: int = 3) -> float:
 
 def compute_earnings_quality(symbol: str, data: dict) -> dict[str, float]:
     """Compute 5 earnings-quality features from PIT data."""
-    eps_vals = _pit_series(symbol, "eps_quarterly", 4)
-    rev_vals = _pit_series(symbol, "revenue_quarterly", 4)
-    opm_vals = _pit_series(symbol, "opm", 3)
-    ccc_vals = _pit_series(symbol, "cash_conversion_cycle", 2)
-    capex_vals = _pit_series(symbol, "capex", 1)
-    depr_vals = _pit_series(symbol, "depreciation", 1)
+    eps_vals = _pit_series(symbol, "eps_quarterly", 4, as_of_date=data.get("as_of_date"))
+    rev_vals = _pit_series(symbol, "revenue_quarterly", 4, as_of_date=data.get("as_of_date"))
+    opm_vals = _pit_series(symbol, "opm", 3, as_of_date=data.get("as_of_date"))
+    ccc_vals = _pit_series(symbol, "cash_conversion_cycle", 2, as_of_date=data.get("as_of_date"))
+    capex_vals = _pit_series(symbol, "capex", 1, as_of_date=data.get("as_of_date"))
+    depr_vals = _pit_series(symbol, "depreciation", 1, as_of_date=data.get("as_of_date"))
 
     capex_to_depr = np.nan
     if capex_vals and depr_vals and depr_vals[0] != 0:
@@ -218,7 +234,7 @@ def compute_ownership_signals(symbol: str, data: dict) -> dict[str, float]:
         ("fii_change_3m", "fii_holding", "fii_holding"),
         ("pledge_change", "promoter_pledge", "pledge_pct"),
     ]:
-        series = _pit_series(symbol, pit_metric, 2)
+        series = _pit_series(symbol, pit_metric, 2, as_of_date=data.get("as_of_date"))
         if len(series) >= 2:
             result[feat] = series[0] - series[1]
         else:
@@ -233,37 +249,16 @@ def compute_relative_strength(symbol: str, data: dict) -> dict[str, float]:
 
     # rs_vs_nifty: stock 3M return minus Nifty 3M return
     # We use a simple benchmark estimate — Nifty averages ~3% per quarter
-    nifty_3m = _get_nifty_3m_return()
+    nifty_3m = _get_nifty_3m_return(data.get("as_of_date"))
     rs_vs_nifty = (ret_3m - nifty_3m) if math.isfinite(ret_3m) else np.nan
 
-    # price_vs_200dma: distance from 200-day moving average
+    # Historical moving averages can only use observations already available.
+    prices = _pit_series(symbol, "price", 200, as_of_date=data.get("as_of_date"))
     price_vs_200dma = np.nan
-    try:
-        from modules.data_layer.db_utils import get_db_connection
-
-        clean = symbol.replace(".NS", "").replace(".BO", "")
-        with get_db_connection("pit_store.db") as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT value FROM pit_data
-                WHERE symbol = ? AND metric_name = 'price'
-                ORDER BY as_of_date DESC LIMIT 200
-                """,
-                (clean,),
-            )
-            prices = [float(r[0]) for r in cur.fetchall() if r[0] is not None]
-        if len(prices) >= 200:
-            dma_200 = sum(prices) / len(prices)
-            if dma_200 > 0:
-                price_vs_200dma = (prices[0] / dma_200) - 1.0
-        elif len(prices) >= 50:
-            # Use available data as approximation
-            dma = sum(prices) / len(prices)
-            if dma > 0:
-                price_vs_200dma = (prices[0] / dma) - 1.0
-    except Exception:
-        pass
+    if len(prices) >= 50:
+        dma = sum(prices) / len(prices)
+        if dma > 0:
+            price_vs_200dma = prices[0] / dma - 1.0
 
     # sector_rs_rank: compute later in batch mode (requires all stocks)
     sector_rs_rank = _sf(data.get("sector_rs_rank"), np.nan)
@@ -275,26 +270,29 @@ def compute_relative_strength(symbol: str, data: dict) -> dict[str, float]:
     }
 
 
-def _get_nifty_3m_return() -> float:
-    """Get Nifty 50 3-month return from DB or use default estimate."""
+def _get_nifty_3m_return(as_of_date=None) -> float:
+    """Get Nifty 50 return using closes available at the decision date."""
+    if pd.isna(as_of_date):
+        prices = _pit_series("NIFTY50", "price", 63)
+        return prices[0] / prices[-1] - 1.0 if len(prices) >= 2 and prices[-1] > 0 else 0.03
     try:
+        from contextlib import closing
         from modules.data_layer.db_utils import get_db_connection
 
-        with get_db_connection("pit_store.db") as conn:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT value FROM pit_data
-                WHERE symbol = 'NIFTY50' AND metric_name = 'price'
-                ORDER BY as_of_date DESC LIMIT 63
-                """,
-            )
-            prices = [float(r[0]) for r in cur.fetchall() if r[0] is not None]
-        if len(prices) >= 2:
-            return (prices[0] / prices[-1]) - 1.0
+        end = pd.Timestamp(as_of_date).normalize()
+        start = end - pd.DateOffset(months=3)
+        with closing(get_db_connection("pit_store.db")) as conn:
+            def close_at(day):
+                row = conn.execute(
+                    "SELECT close FROM price_history WHERE symbol = '^NSEI' AND date BETWEEN ? AND ? "
+                    "AND close > 0 ORDER BY date DESC LIMIT 1",
+                    ((day - pd.Timedelta(days=7)).strftime("%Y-%m-%d"), day.strftime("%Y-%m-%d")),
+                ).fetchone()
+                return float(row[0]) if row else np.nan
+
+            return close_at(end) / close_at(start) - 1.0
     except Exception:
-        pass
-    return 0.03  # ~3% quarterly average fallback
+        return np.nan
 
 
 def compute_valuation_context(symbol: str, data: dict) -> dict[str, float]:
@@ -314,7 +312,7 @@ def compute_valuation_context(symbol: str, data: dict) -> dict[str, float]:
     fcf_yield = np.nan
     mcap = _sf(data.get("market_cap_cr"), 0)
     cfo = _sf(data.get("cfo_pat_ratio"), np.nan)
-    pat = _pit_series(symbol, "pat", 1)
+    pat = _pit_series(symbol, "pat", 1, as_of_date=data.get("as_of_date"))
     if mcap > 0 and pat and math.isfinite(cfo):
         fcf_approx = pat[0] * cfo  # CFO ≈ PAT * cfo_pat_ratio
         fcf_yield = _safe_div(fcf_approx, mcap * 10_000_000)  # cr to absolute

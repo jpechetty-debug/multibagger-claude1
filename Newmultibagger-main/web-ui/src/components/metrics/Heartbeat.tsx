@@ -10,11 +10,17 @@ export function Heartbeat() {
   const [isHealthy, setIsHealthy] = useState(true)
   const [swarmStatus, setSwarmStatus] = useState<SwarmStatusResponse | null>(null)
   const [recentAlert, setRecentAlert] = useState<SwarmAlert | null>(null)
+  const [swarmError, setSwarmError] = useState(false)
+  const [alertsError, setAlertsError] = useState(false)
 
   useEffect(() => {
     let isCancelled = false
+    let healthPending = false
+    let swarmPending = false
 
     const checkLatency = async () => {
+      if (healthPending) return
+      healthPending = true
       const start = performance.now()
       try {
         await api.getHealth()
@@ -28,22 +34,28 @@ export function Heartbeat() {
           setLatency(null)
           setIsHealthy(false)
         }
+      } finally {
+        healthPending = false
       }
     }
 
     const checkSwarm = async () => {
-      try {
-        const [status, alerts] = await Promise.all([
-          api.getSwarmStatus(),
-          api.getSwarmAlerts()
-        ])
+      if (swarmPending) return
+      swarmPending = true
+      const status = api.getSwarmStatus().then(data => {
         if (!isCancelled) {
-          setSwarmStatus(status)
-          if (alerts.length > 0) setRecentAlert(alerts[0])
+          setSwarmStatus(data)
+          setSwarmError(false)
         }
-      } catch (err) {
-        console.error("Swarm check failed", err)
-      }
+      }).catch(() => { if (!isCancelled) setSwarmError(true) })
+      const alerts = api.getSwarmAlerts().then(data => {
+        if (!isCancelled) {
+          setRecentAlert(data[0] ?? null)
+          setAlertsError(false)
+        }
+      }).catch(() => { if (!isCancelled) setAlertsError(true) })
+      await Promise.allSettled([status, alerts])
+      swarmPending = false
     }
 
     void checkLatency()
@@ -104,7 +116,7 @@ export function Heartbeat() {
           <div className="flex items-center gap-2">
             <ShieldCheck className={`h-3 w-3 ${swarmStatus?.status === 'online' ? 'text-brand-primary' : 'text-brand-text-dim'}`} />
             <span className="text-[9px] font-mono font-bold uppercase text-brand-text-dim">
-              Swarm: {swarmStatus?.status || 'offline'}
+              Swarm: {swarmStatus?.status || 'unknown'}{swarmError ? ' (status unavailable)' : ''}
             </span>
           </div>
           {swarmStatus?.active_agents && (
@@ -114,6 +126,7 @@ export function Heartbeat() {
           )}
         </div>
         
+        {alertsError && <p className="text-[9px] text-brand-rose">Swarm alerts unavailable{recentAlert ? ' · showing last alert' : ''}</p>}
         {recentAlert ? (
           <div className="rounded border border-brand-primary/20 bg-brand-primary/5 p-2">
             <div className="flex items-center gap-2">

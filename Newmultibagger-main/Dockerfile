@@ -19,7 +19,7 @@ COPY . .
 # runtime/models/ is git-ignored (models are large binary artifacts).
 # Create it here so model_is_trained() never fails with FileNotFoundError
 # and bootstrap has somewhere to write xgboost_meta_model.pkl.
-RUN mkdir -p runtime/models runtime/reports runtime/cache
+RUN mkdir -p runtime/models runtime/reports runtime/cache runtime/jobs
 
 RUN groupadd -r appuser && useradd -r -g appuser appuser && chown -R appuser:appuser /app
 USER appuser

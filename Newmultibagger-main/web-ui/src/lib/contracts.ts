@@ -1,4 +1,6 @@
 export type SignalAction = 'BUY' | 'WATCH' | 'REJECT' | 'DISQUALIFIED'
+export type FreshnessStatus = 'FRESH' | 'STALE' | 'EXPIRED' | 'UNKNOWN'
+export type PickStatus = 'READY' | 'WATCH' | 'OUTSIDE_SCREEN'
 
 export interface BackendRegimeStatusResponse {
   regime: string
@@ -8,7 +10,7 @@ export interface BackendRegimeStatusResponse {
   votes: Record<string, unknown>
   is_forced: boolean
   details: Record<string, unknown>
-  timestamp: string
+  timestamp: string | null
   stale?: boolean
   error?: string | null
 }
@@ -32,6 +34,35 @@ export interface BackendStockRecord {
   conviction_score?: number | null
   As_Of_Date?: string | null
   as_of_date?: string | null
+  signal_action?: SignalAction | null
+  freshness_status?: FreshnessStatus | null
+  freshness_source_date?: string | null
+  freshness_age_days?: number | null
+  freshness_reason?: string | null
+  buy_eligible?: boolean | null
+  pick_status?: PickStatus | null
+  pick_rank?: number | null
+  pick_score?: number | null
+  pick_reasons?: string[] | null
+  last_price_date?: string | null
+  price_history_source?: string | null
+  avg_volume_10d?: number | null
+  history_bars_1y?: number | null
+  pledge_pct?: number | null
+  pledge_report_date?: string | null
+  pledge_published_date?: string | null
+  pledge_source?: string | null
+  quarter_end?: string | null
+  quarterly_as_of_date?: string | null
+  quarterly_date_estimated?: boolean | null
+  quarterly_source?: string | null
+  quarterly_growth_score?: number | null
+  quarterly_sales_yoy?: number | null
+  earnings_velocity_yoy?: number | null
+  quarterly_sales_acceleration?: number | null
+  quarterly_pat_acceleration?: number | null
+  quarterly_operating_margin_delta?: number | null
+  quarterly_net_margin_delta?: number | null
   [key: string]: unknown
 }
 
@@ -75,6 +106,7 @@ export interface MarketRegimeData {
   details: Record<string, unknown>
   timestamp: string
   stale: boolean
+  error?: string | null
 }
 
 export interface SignalData {
@@ -89,6 +121,14 @@ export interface SignalData {
   asOfDate: string | null
   dataQuality: number
   dataQualityFlags: string
+  freshnessStatus: FreshnessStatus
+  freshnessAgeDays: number | null
+  freshnessReason: string
+  buyEligible: boolean
+  pickStatus?: PickStatus | null
+  pickRank?: number | null
+  pickScore?: number | null
+  pickReasons?: string[]
   raw: BackendStockRecord
 }
 
@@ -136,16 +176,30 @@ export interface QuarterlyTimeline {
 }
 
 export interface DataFreshnessResponse {
-  status: 'FRESH' | 'STALE' | 'EXPIRED' | 'UNKNOWN'
+  status: FreshnessStatus
   latest_as_of_date: string | null
-  age_days: number
+  age_days: number | null
   source: string
   data_quality: number
+  universe_version?: string
+  alert_message?: string | null
+  buy_block_age_days?: number
+  fresh_max_days?: number
+  stale_max_days?: number
+  available?: boolean
   scheduled_refresh: {
     status: string
     last_scan?: string | null
     age_hours?: number
     next_expected?: string
+    job_status?: string
+    job_timestamp?: string
+    job_progress?: {
+      total: number | null
+      processed: number
+      succeeded: number
+      failed: number
+    }
   }
   universe_counts: {
     fresh: number
@@ -153,6 +207,9 @@ export interface DataFreshnessResponse {
     expired: number
     incomplete: number
     total: number
+    observed?: number
+    missing?: number | null
+    buy_eligible?: number
   }
 }
 
@@ -175,9 +232,14 @@ export interface UniverseQualityResponse {
   stale_count: number
   expired_count: number
   incomplete_count: number
-  stale_pct: number
+  stale_pct: number | null
   alert_active: boolean
   alert_message: string | null
+  universe_version?: string
+  observed_count?: number
+  missing_count?: number | null
+  buy_eligible_count?: number
+  available?: boolean
 }
 
 export interface ScoreDistributionResponse {
@@ -293,4 +355,26 @@ export interface SwarmAlert {
   confidence: number
   message: string
   timestamp?: string
+}
+export interface ScanSubmission {
+  status: string
+  message: string
+  task_id: string
+  job_status: ScanJob['status']
+  mode: 'asyncio' | 'celery'
+  status_url: string
+}
+
+export interface ScanJob {
+  task_id: string
+  status: 'queued' | 'running' | 'finalizing' | 'completed' | 'partial' | 'failed'
+  error: string | null
+  progress: {
+    total: number | null
+    processed: number
+    succeeded: number
+    failed: number
+    sample_failures: { symbol: string; error: string | null }[]
+  }
+  result: { total: number; success: number; failed: number; persisted: number } | null
 }

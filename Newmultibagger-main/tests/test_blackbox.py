@@ -2,13 +2,15 @@ import csv
 import os
 import sys
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 # Add parent directory to path
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from modules.optimizer import PortfolioOptimizer
 from modules.risk import RiskGovernor
-from modules.risk.risk import REJECTED_TRADES_LOG
 
 
 class TestBlackBoxRecorder(unittest.TestCase):
@@ -18,17 +20,14 @@ class TestBlackBoxRecorder(unittest.TestCase):
     """
 
     def setUp(self):
-        # Clean up previous log
-        if os.path.exists(REJECTED_TRADES_LOG):
-            os.remove(REJECTED_TRADES_LOG)
-
+        storage = TemporaryDirectory(prefix="risk-test-")
+        self.addCleanup(storage.cleanup)
+        self.log_path = Path(storage.name) / "rejected_trades.csv"
+        patcher = patch("modules.risk.risk.REJECTED_TRADES_LOG", str(self.log_path))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.risk = RiskGovernor()
         self.optimizer = PortfolioOptimizer()
-
-    def tearDown(self):
-        # Clean up after test to avoid polluting dashboard/logs
-        if os.path.exists(REJECTED_TRADES_LOG):
-            os.remove(REJECTED_TRADES_LOG)
 
     def test_risk_rejection_logging(self):
         print("\n[TEST] Testing Risk Rejection Logging...")
@@ -46,9 +45,9 @@ class TestBlackBoxRecorder(unittest.TestCase):
         self.risk.validate_correlation_risk(0.80)
 
         # Verify Log File
-        self.assertTrue(os.path.exists(REJECTED_TRADES_LOG), "Log file not created")
+        self.assertTrue(self.log_path.exists(), "Log file not created")
 
-        with open(REJECTED_TRADES_LOG, encoding="utf-8") as f:
+        with self.log_path.open(encoding="utf-8") as f:
             reader = csv.reader(f)
             rows = list(reader)
 
@@ -78,7 +77,7 @@ class TestBlackBoxRecorder(unittest.TestCase):
         self.optimizer.optimize_allocation(stocks)
 
         # Read Log again (append mode)
-        with open(REJECTED_TRADES_LOG, encoding="utf-8") as f:
+        with self.log_path.open(encoding="utf-8") as f:
             lines = f.readlines()
 
         found = False

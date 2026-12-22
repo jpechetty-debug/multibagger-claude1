@@ -11,7 +11,7 @@ import {
   ResponsiveContainer,
   Legend
 } from 'recharts'
-import { api } from '../lib/api'
+import { api, getApiErrorMessage } from '../lib/api'
 import type { SignalData, HistoryPoint } from '../lib/contracts'
 import { MetricExplainer } from '../components/metrics/MetricExplainer'
 import { StockDetailSkeleton } from '../components/ui/Skeleton'
@@ -37,36 +37,50 @@ export function StockDetail() {
   
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [historyError, setHistoryError] = useState<string | null>(null)
+  const [thesisError, setThesisError] = useState<string | null>(null)
   
   const [stock, setStock] = useState<SignalData | null>(null)
   const [history, setHistory] = useState<HistoryPoint[]>([])
+  const [historyLoading, setHistoryLoading] = useState(true)
   const [thesis, setThesis] = useState<string>('No thesis generated.')
 
   useEffect(() => {
-    async function loadDetail() {
-      if (!symbol) return
-      setLoading(true)
-      try {
-        const [stocks, hist, thes] = await Promise.all([
-          api.getStocks(),
-          api.getHistory(symbol),
-          api.getThesis(symbol)
-        ])
-        
-        const matched = stocks.find(s => s.symbol === symbol)
-        if (matched) setStock(matched)
-        
-        setHistory(hist || [])
-        setThesis(thes?.thesis || 'No thesis generated. Ensure LLM is running.')
-        setError(null)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Error fetching details.')
-      } finally {
-        setLoading(false)
+    if (!symbol) return
+    let cancelled = false
+    setLoading(true)
+    setStock(null)
+    setHistory([])
+    setHistoryLoading(true)
+    setThesis('Loading thesis…')
+    setError(null)
+    setHistoryError(null)
+    setThesisError(null)
+
+    const stocks = api.getStocks().then(data => {
+      if (!cancelled) setStock(data.find(item => item.symbol === symbol) ?? null)
+    }).catch(err => {
+      if (!cancelled) setError(getApiErrorMessage(err))
+    }).finally(() => {
+      if (!cancelled) setLoading(false)
+    })
+    const historyRequest = api.getHistory(symbol).then(data => {
+      if (!cancelled) setHistory(data ?? [])
+    }).catch(err => {
+      if (!cancelled) setHistoryError(getApiErrorMessage(err))
+    }).finally(() => {
+      if (!cancelled) setHistoryLoading(false)
+    })
+    const thesisRequest = api.getThesis(symbol).then(data => {
+      if (!cancelled) setThesis(data?.thesis || 'No thesis generated.')
+    }).catch(err => {
+      if (!cancelled) {
+        setThesisError(getApiErrorMessage(err))
+        setThesis('Thesis unavailable.')
       }
-    }
-    
-    void loadDetail()
+    })
+    void Promise.allSettled([stocks, historyRequest, thesisRequest])
+    return () => { cancelled = true }
   }, [symbol])
 
   if (loading) {
@@ -132,6 +146,12 @@ export function StockDetail() {
         </button>
       </div>
 
+      {(historyError || thesisError) && (
+        <div role="status" className="mb-4 rounded-lg border border-brand-rose/20 bg-brand-rose/5 p-3 text-sm text-brand-rose">
+          {historyError && <p>Price history unavailable · {historyError}</p>}
+          {thesisError && <p>Thesis unavailable · {thesisError}</p>}
+        </div>
+      )}
       {/* Header Section */}
       <div className="brutalist-card p-6 md:p-8 mb-8 border-brand-accent/30 group">
          <div className="flex flex-col md:flex-row md:items-start justify-between gap-6">
@@ -149,6 +169,10 @@ export function StockDetail() {
                 </div>
               </div>
               <p className="font-mono text-lg text-brand-text-dim uppercase tracking-widest mb-1">{stock.name}</p>
+              <p className={stock.buyEligible ? 'text-xs text-brand-text-dim' : 'text-xs text-brand-rose'}>
+                {stock.freshnessStatus}{stock.freshnessAgeDays != null && ` · ${stock.freshnessAgeDays} days`}
+                {' · '}{stock.freshnessReason}
+              </p>
               <div className="flex items-center gap-3 mt-1">
                 <p className="font-mono text-xs text-brand-text-dim uppercase">{stock.sector}</p>
                 <div className="h-1 w-1 rounded-full bg-white/20" />
@@ -263,7 +287,7 @@ export function StockDetail() {
                 </ResponsiveContainer>
               ) : (
                 <div className="w-full h-full flex items-center justify-center font-mono text-sm text-brand-text-dim border border-dashed border-white/10">
-                  Insufficient historical data available.
+                  {historyLoading ? 'Loading history…' : historyError ? 'Price history unavailable.' : 'Insufficient historical data available.'}
                 </div>
               )}
             </div>

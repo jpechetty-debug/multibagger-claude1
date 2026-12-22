@@ -41,7 +41,7 @@ def test_units_converted(monkeypatch):
 
 def test_missing_values_stay_none(monkeypatch):
     out = _fetch(monkeypatch, {"currentPrice": 100.0, "returnOnEquity": float("nan")})
-    for key in ("ROE%", "Sales_Growth_TTM%", "Debt_Equity", "CFO_PAT_Ratio"):
+    for key in ("ROE%", "Sales_Growth_TTM%", "Debt_Equity", "CFO_PAT_Ratio", "pledge_percent"):
         assert out[key] is None, key
 
 

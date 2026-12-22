@@ -78,11 +78,18 @@ def test_waiver_hides_until_expiry_then_fails(monkeypatch):
 
 
 def test_cli_exit_code(tmp_path):
-    path = tmp_path / "picks.db"
+    path = tmp_path / "picks # snapshot.db"
     conn = _db(str(path), debt_equity=lambda i: 0.0)
     conn.commit()
     conn.close()
     assert dq_audit.main(["--db", str(path)]) == 1
+
+
+def test_audit_does_not_create_missing_database(tmp_path):
+    path = tmp_path / "missing.db"
+    with pytest.raises(sqlite3.OperationalError):
+        dq_audit.main(["--db", str(path)])
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("rows", [0, 10])

@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import importlib.util
-
 # Skip DuckDB sqlite_scanner download in CI/sandboxed environments.
 # Must be set before db.db_core is imported (which happens when main.py is imported).
 import os as _os
-import sys
-from pathlib import Path
 
 import pytest
 
@@ -15,33 +11,22 @@ _os.environ.setdefault("SOVEREIGN_TESTING", "1")  # skip lifespan background tas
 _os.environ.setdefault("INTEL_CACHE_DISABLED", "true")  # no shared on-disk intel cache between tests
 
 
-ROOT = Path(__file__).resolve().parents[1]
+@pytest.fixture(autouse=True)
+def offline_scoring_inputs(request, monkeypatch):
+    """Keep scoring regressions deterministic without replacing imported modules."""
+    if request.node.get_closest_marker("live"):
+        return
+    from modules.scoring import adjustments, factors
 
-
-def _load_real_module(module_name: str, relative_path: str):
-    module_path = ROOT / relative_path
-    spec = importlib.util.spec_from_file_location(module_name, module_path)
-    if spec is None or spec.loader is None:  # pragma: no cover
-        raise ImportError(f"Unable to load module {module_name} from {module_path}")
-
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    sys.modules[module_name] = module
-    return module
-
-
-def pytest_runtest_setup(item):
-    """
-    Prevent global MagicMock stubs from other test modules from leaking into
-    ``test_new_features`` during full-suite execution.
-    """
-    if item.module.__name__.endswith("test_new_features"):
-        estimates = _load_real_module("modules.estimates", "modules/estimates.py")
-        promoter_intel = _load_real_module("modules.promoter_intel", "modules/intelligence/promoter_intel.py")
-
-        item.module.analyze_estimate_momentum = estimates.analyze_estimate_momentum
-        item.module.compute_own_estimate = estimates.compute_own_estimate
-        item.module.calculate_promoter_score = promoter_intel.calculate_promoter_score
+    monkeypatch.setattr(adjustments, "calculate_promoter_score", lambda _symbol: {
+        "is_disqualified": False, "score_adjustment": 0,
+    })
+    monkeypatch.setattr(adjustments, "get_estimate_data", lambda _symbol: {
+        "momentum": {"is_disqualified": False, "score_cap": None, "score_adjustment": 0},
+    })
+    monkeypatch.setattr(factors.news_engine, "get_alpha_signal", lambda _symbol: {
+        "sentiment_score": 0.0, "alignment": "Neutral", "headline_count": 0, "sentiment_summary": "",
+    })
 
 
 @pytest.fixture(autouse=True)

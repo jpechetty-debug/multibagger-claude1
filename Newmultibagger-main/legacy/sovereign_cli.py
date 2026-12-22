@@ -245,20 +245,28 @@ def _load_walk_forward_symbols(args):
 
     limit = int(getattr(args, "universe_size", 50) or 50)
     try:
+        from backtest.pit_history import prepare_pit_history
+
         conn = get_connection()
-        df = pd.read_sql(
-            "SELECT symbol FROM multibaggers ORDER BY score DESC LIMIT ?",
-            conn,
-            params=(limit,),
-        )
-        conn.close()
+        try:
+            df = prepare_pit_history(pd.read_sql("SELECT * FROM fundamentals_pit", conn))
+        finally:
+            conn.close()
     except Exception as exc:
         print(f"Failed to load backtest universe: {exc}")
         return []
 
     if df.empty or "symbol" not in df.columns:
         return []
-    return [str(s).strip() for s in df["symbol"].tolist() if str(s).strip()]
+    # Establish a fixed cohort from the first historical rebalance window.
+    # Selecting today's winners would leak future membership into the replay.
+    frequency = "M" if str(getattr(args, "rebalance", "quarterly")).lower() in {"monthly", "m"} else "Q"
+    periods = df["as_of_date"].dt.to_period(frequency)
+    first = df.loc[periods == periods.min()].sort_values("as_of_date", kind="stable")
+    first = first.drop_duplicates("symbol", keep="last")
+    first["score"] = pd.to_numeric(first["score"], errors="coerce")
+    ranked = first.dropna(subset=["score"]).sort_values(["score", "symbol"], ascending=[False, True])
+    return [str(s).strip() for s in ranked["symbol"].head(limit) if isinstance(s, str) and s.strip()]
 
 
 def _build_vectorbt_engine(period, transaction_cost, benchmark_symbol):
@@ -275,7 +283,7 @@ def _fmt_pct(value, signed=False):
     try:
         number = float(value)
     except (TypeError, ValueError):
-        number = 0.0
+        return "N/A"
     prefix = "+" if signed and number > 0 else ""
     return f"{prefix}{number:.2f}%"
 
@@ -284,7 +292,7 @@ def _fmt_num(value):
     try:
         return f"{float(value):.2f}"
     except (TypeError, ValueError):
-        return "0.00"
+        return "N/A"
 
 
 def _write_walk_forward_report(result, report_path):
@@ -456,7 +464,7 @@ async def cmd_paper_trade(args):
     log_file = SIGNALS_LOG
     history = []
     if os.path.exists(log_file):
-        with open(log_file, "r") as f:
+        with open(log_file) as f:
             try: history = json.load(f)
             except: history = []
 
@@ -637,7 +645,7 @@ async def main():
         aliases=["walkforward", "wf"],
         help="XGBoost expanding-window portfolio backtest",
     )
-    wf_parser.add_argument("--symbols", help="Comma-separated symbols. Defaults to DB top scores.")
+    wf_parser.add_argument("--symbols", help="Comma-separated fixed universe. Defaults to top scores from the first historical period.")
     wf_parser.add_argument("--universe-size", type=int, default=50)
     wf_parser.add_argument("--period", default="5y")
     wf_parser.add_argument("--rebalance", choices=["monthly", "quarterly", "M", "Q"], default="quarterly")

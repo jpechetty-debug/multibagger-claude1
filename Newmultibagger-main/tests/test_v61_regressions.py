@@ -1,5 +1,7 @@
 import os
 import sys
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from unittest.mock import patch
 
 import pandas as pd
@@ -72,6 +74,9 @@ def test_multibagger_hunt_applies_phase1_trust_gate():
         "cfo_pat_ratio": 1.1,
         "promoter_holding": 55.0,
         "pledge_pct": 0.0,
+        "pledge_source": "nse_pledge_disclosure",
+        "pledge_report_date": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(),
+        "pledge_published_date": datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat(),
         "piotroski_score": 7,
         "market_cap_cr": 2500.0,
         "data_confidence": 75.0,

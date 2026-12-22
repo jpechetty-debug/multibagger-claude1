@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { describe, expect, it, beforeEach, vi } from 'vitest'
 
@@ -62,6 +62,10 @@ const sampleSignals: SignalData[] = [
     raw: { symbol: 'INFY.NS' },
     dataQuality: 95,
     dataQualityFlags: '',
+    freshnessStatus: 'FRESH',
+    freshnessAgeDays: 1,
+    freshnessReason: 'Within BUY window',
+    buyEligible: true,
   },
   {
     symbol: 'HDFCBANK.NS',
@@ -76,6 +80,10 @@ const sampleSignals: SignalData[] = [
     raw: { symbol: 'HDFCBANK.NS' },
     dataQuality: 98,
     dataQualityFlags: '',
+    freshnessStatus: 'FRESH',
+    freshnessAgeDays: 1,
+    freshnessReason: 'Within BUY window',
+    buyEligible: true,
   },
 ]
 
@@ -136,6 +144,22 @@ describe('App', () => {
     expect(screen.queryByText('Retry sync')).not.toBeInTheDocument()
   })
 
+  it('defaults to the server shortlist and lets the user review the broader feed', async () => {
+    getStocksMock.mockResolvedValue([
+      { ...sampleSignals[0], pickStatus: 'OUTSIDE_SCREEN', pickRank: 2, score: 99 },
+      { ...sampleSignals[1], pickStatus: 'WATCH', pickRank: 1, pickScore: 77, pickReasons: ['Quote date unavailable'] },
+    ])
+    getRegimeMock.mockResolvedValue(sampleRegime)
+    renderApp()
+
+    expect(await screen.findByText('HDFC Bank')).toBeInTheDocument()
+    expect(screen.queryByText('Infosys')).not.toBeInTheDocument()
+    expect(screen.getByText('Quote date unavailable')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Show all ranked stocks' }))
+    const infosys = await screen.findByText('Infosys')
+    expect(screen.getByText('HDFC Bank').compareDocumentPosition(infosys) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
   it('shows an error banner and recovers after retrying', async () => {
     getStocksMock
       .mockRejectedValueOnce(new Error('Backend offline'))
@@ -152,6 +176,56 @@ describe('App', () => {
     await waitFor(() => {
       expect(screen.queryByText('Backend offline')).not.toBeInTheDocument()
     })
+  })
+
+  it('shows stock data even when the market-regime request fails', async () => {
+    getStocksMock.mockResolvedValue(sampleSignals)
+    getRegimeMock.mockRejectedValue(new Error('Regime service unreachable'))
+    renderApp()
+    expect(await screen.findByText('Infosys')).toBeInTheDocument()
+    expect(screen.getByText(/Regime unavailable or stale.*Regime service unreachable/i)).toBeInTheDocument()
+    expect(screen.getByText('UNKNOWN')).toBeInTheDocument()
+    expect(screen.getByText('Sync pending')).toBeInTheDocument()
+    expect(screen.getByText('Showing 2/2 signals')).toBeInTheDocument()
+  })
+
+  it('renders stock signals before a slow regime request settles', async () => {
+    let resolveRegime!: (regime: MarketRegimeData) => void
+    getStocksMock.mockResolvedValue(sampleSignals)
+    getRegimeMock.mockReturnValue(new Promise(resolve => { resolveRegime = resolve }))
+    renderApp()
+    expect(await screen.findByText('Infosys')).toBeInTheDocument()
+    expect(screen.getByText('Sync pending')).toBeInTheDocument()
+    await act(async () => { resolveRegime(sampleRegime) })
+    expect(screen.getByText('BULLISH')).toBeInTheDocument()
+  })
+
+  it('keeps the last successful signals and regime when a retry only partially succeeds', async () => {
+    getStocksMock.mockResolvedValueOnce(sampleSignals).mockRejectedValueOnce(new Error('Stock refresh failed'))
+    getRegimeMock.mockRejectedValueOnce(new Error('Regime failed')).mockResolvedValueOnce(sampleRegime)
+    renderApp()
+    expect(await screen.findByText('Infosys')).toBeInTheDocument()
+    // A regime error does not create a stock retry banner. Use the screener's refresh button.
+    fireEvent.click(screen.getByRole('button', { name: 'Screener' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText('Stock refresh failed')).toBeInTheDocument()
+    expect(screen.getByText('BULLISH')).toBeInTheDocument()
+    expect(screen.getByText('Infosys')).toBeInTheDocument()
+    expect(screen.queryByText(/Regime unavailable or stale/)).not.toBeInTheDocument()
+  })
+
+  it('preserves a known regime when the backend returns a stale response without a timestamp', async () => {
+    getStocksMock.mockResolvedValue(sampleSignals)
+    getRegimeMock.mockResolvedValueOnce(sampleRegime).mockResolvedValueOnce({
+      ...sampleRegime, regime: 'UNKNOWN', timestamp: '', stale: true, error: 'Provider unavailable',
+    })
+    renderApp()
+    expect(await screen.findByText('BULLISH')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Screener' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    expect(await screen.findByText(/Regime unavailable or stale.*Provider unavailable/)).toBeInTheDocument()
+    expect(screen.getByText('BULLISH')).toBeInTheDocument()
+    expect(screen.getByText('Infosys')).toBeInTheDocument()
   })
 
   it('filters the signal grid and shows the empty-search state', async () => {

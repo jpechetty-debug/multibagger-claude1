@@ -71,7 +71,7 @@ WAIVERS: dict[tuple[str, str], tuple[str, str]] = {
     ("dead", "data_source"): ("provenance column added 2026-10-07; filled by the next scan", "2026-12-31"),
     ("dead", "data_freshness"): ("provenance column added 2026-10-07; filled by the next scan", "2026-12-31"),
     ("placeholder", "sector"): ("fixed in code; stored rows refresh on next scan", "2026-10-13"),
-    ("dead", "pledge_pct"): ("no free source: Screener.in pages carry no pledge row", "2026-12-31"),
+    ("dead", "pledge_pct"): ("NSE disclosure enrichment added; stored rows refresh on the next scan", "2026-12-31"),
     **{("dead", c): ("computed by the scan but dropped on save; fix next", "2026-12-31") for c in (
         "roce", "revenue_cagr_5y", "pat_cagr_5y", "eps_cagr_5y", "median_pat_growth", "piotroski_score",
         "roa_pct", "net_margin_pct", "asset_turnover", "financial_leverage", "ocf_yield",
@@ -184,7 +184,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB)
     args = parser.parse_args(argv)
-    conn = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+    conn = sqlite3.connect(f"{args.db.resolve().as_uri()}?mode=ro", uri=True)
     try:
         return 0 if report(audit(conn)) else 1
     finally:

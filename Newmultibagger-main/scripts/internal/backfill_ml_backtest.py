@@ -153,19 +153,20 @@ def backfill_backtest_metrics():
         for sym in batch:
             sym_ns = sym if sym.endswith((".NS", ".BO")) else sym + ".NS"
             bt = batch_results.get(sym_ns, batch_results.get(sym, {}))
-            cagr = bt.get("cagr", 0.0)
+            total_processed += 1
+            if bt.get("status") != "OK" or bt.get("cagr") is None:
+                continue
+            cagr = bt["cagr"]
             updates.append(
                 (
                     cagr,
-                    bt.get("win_rate", 0.0),
-                    bt.get("max_drawdown", 0.0),
-                    bt.get("sharpe_ratio", 0.0),
+                    bt.get("win_rate"),
+                    bt.get("max_drawdown"),
+                    bt.get("sharpe_ratio"),
                     sym,
                 )
             )
-            if cagr != 0.0:
-                total_filled += 1
-            total_processed += 1
+            total_filled += 1
 
         # Write batch to DB with retry
         def _do_bt_write(u=updates):

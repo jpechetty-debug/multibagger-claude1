@@ -10,8 +10,14 @@ All public functions maintain identical signatures to the legacy module
 for backwards compatibility.
 """
 
+import json
+import math
 import time
+from contextlib import closing
 from datetime import datetime
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -108,6 +114,14 @@ def _ensure_column(conn, table_name, column_name, column_type):
 
 # ── PIT Table DDL ─────────────────────────────────────────────────────────────
 
+_QUARTERLY_COLUMNS = {
+    "quarterly_as_of_date": "DATE", "quarterly_source": "TEXT", "quarterly_date_estimated": "INTEGER",
+    "quarterly_sales_yoy": "REAL", "quarterly_sales_yoy_prev": "REAL", "quarterly_pat_yoy_prev": "REAL",
+    "quarterly_pat_cr": "REAL", "quarterly_pat_year_ago_cr": "REAL", "quarterly_net_margin": "REAL",
+    "quarterly_net_margin_year_ago": "REAL", "quarterly_operating_margin": "REAL",
+    "quarterly_operating_margin_year_ago": "REAL", "margin_expansion_slope": "REAL",
+}
+
 
 def _ensure_fundamentals_pit_table(conn):
     conn.execute(
@@ -146,6 +160,26 @@ def _ensure_fundamentals_pit_table(conn):
     _ensure_column(conn, "fundamentals_pit", "asset_turnover", "REAL")
     _ensure_column(conn, "fundamentals_pit", "financial_leverage", "REAL")
     _ensure_column(conn, "fundamentals_pit", "roa_pct", "REAL")
+    _ensure_column(conn, "fundamentals_pit", "ocf_yield", "REAL")
+    _ensure_column(conn, "fundamentals_pit", "earnings_velocity_qoq", "REAL")
+    _ensure_column(conn, "fundamentals_pit", "earnings_velocity_yoy", "REAL")
+    _ensure_column(conn, "fundamentals_pit", "source_as_of_date", "DATE")
+    _ensure_column(conn, "fundamentals_pit", "report_date", "DATE")
+    _ensure_column(conn, "fundamentals_pit", "batch_id", "TEXT")
+    for field, kind in _QUARTERLY_COLUMNS.items():
+        _ensure_column(conn, "fundamentals_pit", field, kind)
+    for field, kind in (("pledge_pct", "REAL"), ("pledge_report_date", "DATE"),
+                        ("pledge_published_date", "DATE"), ("pledge_source", "TEXT"),
+                        ("last_price_date", "DATE"), ("price_history_source", "TEXT"),
+                        ("avg_volume_10d", "REAL"), ("history_bars_1y", "INTEGER"),
+                        ("rs_rating", "REAL")):
+        _ensure_column(conn, "fundamentals_pit", field, kind)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS pit_sync_outbox (
+            batch_id TEXT PRIMARY KEY,
+            payload TEXT NOT NULL
+        )
+    """)
     conn.execute(
         """
         CREATE INDEX IF NOT EXISTS idx_fundamentals_pit_as_of_date
@@ -180,8 +214,11 @@ def _ensure_runtime_schema():
     """
     conn = get_connection()
     try:
+        conn.execute("BEGIN IMMEDIATE")
         if _table_exists(conn, "multibaggers"):
             _ensure_column(conn, "multibaggers", "as_of_date", "DATE")
+            _ensure_column(conn, "multibaggers", "last_audited", "TIMESTAMP")
+            _ensure_column(conn, "multibaggers", "down_from_52w_high", "REAL")
         if _table_exists(conn, "valuation_metrics"):
             _ensure_column(conn, "valuation_metrics", "as_of_date", "DATE")
 
@@ -205,11 +242,21 @@ def _ensure_runtime_schema():
             # Hybrid Scoring (ML) columns
             _ensure_column(conn, "multibaggers", "ml_predicted_return", "REAL")
             _ensure_column(conn, "multibaggers", "shap_breakdown", "TEXT")
+            _ensure_column(conn, "multibaggers", "shap_top_drivers", "TEXT")
+            _ensure_column(conn, "multibaggers", "ocf_yield", "REAL")
+            _ensure_column(conn, "multibaggers", "earnings_velocity_qoq", "REAL")
+            _ensure_column(conn, "multibaggers", "earnings_velocity_yoy", "REAL")
+            _ensure_column(conn, "multibaggers", "quarter_end", "DATE")
+            for field, kind in _QUARTERLY_COLUMNS.items():
+                _ensure_column(conn, "multibaggers", field, kind)
             # 52W Range columns
             _ensure_column(conn, "multibaggers", "high_52w", "REAL")
             _ensure_column(conn, "multibaggers", "low_52w", "REAL")
             # Multibagger Hunt columns
             _ensure_column(conn, "multibaggers", "pledge_pct", "REAL")
+            _ensure_column(conn, "multibaggers", "pledge_report_date", "DATE")
+            _ensure_column(conn, "multibaggers", "pledge_published_date", "DATE")
+            _ensure_column(conn, "multibaggers", "pledge_source", "TEXT")
             _ensure_column(conn, "multibaggers", "data_source", "TEXT")
             _ensure_column(conn, "multibaggers", "data_freshness", "TEXT")
             _ensure_column(conn, "multibaggers", "piotroski_score", "INTEGER")
@@ -217,6 +264,10 @@ def _ensure_runtime_schema():
             _ensure_column(conn, "multibaggers", "ret_1m", "REAL")
             _ensure_column(conn, "multibaggers", "ret_3m", "REAL")
             _ensure_column(conn, "multibaggers", "ret_6m", "REAL")
+            _ensure_column(conn, "multibaggers", "avg_volume_10d", "REAL")
+            _ensure_column(conn, "multibaggers", "last_price_date", "DATE")
+            _ensure_column(conn, "multibaggers", "price_history_source", "TEXT")
+            _ensure_column(conn, "multibaggers", "history_bars_1y", "INTEGER")
             _ensure_column(conn, "multibaggers", "vol_breakout", "REAL")
             _ensure_column(conn, "multibaggers", "dist_from_52w_high", "REAL")
             # New Fundamental Scores
@@ -251,259 +302,246 @@ def _ensure_runtime_schema():
 # ── PIT Snapshot Functions ────────────────────────────────────────────────────
 
 
-def _write_fundamentals_snapshot(df_db):
+_PIT_FIELDS = (
+    "symbol", "as_of_date", "price", "sector", "score",
+    "sales_cagr_5y", "avg_roe_5y", "pe_ratio", "debt_equity",
+    "market_cap_cr", "cfo_pat_ratio", "high_52w", "low_52w",
+    "roce", "median_pat_growth", "ret_1m", "ret_3m", "ret_6m",
+    "vol_breakout", "dist_from_52w_high", "ml_rank_score",
+    "promoter_holding", "fii_holding", "dii_holding",
+    "net_margin_pct", "asset_turnover", "financial_leverage", "roa_pct",
+    "ocf_yield", "earnings_velocity_qoq", "earnings_velocity_yoy",
+    "source_updated_at", "source_as_of_date", "report_date", "batch_id",
+    "pledge_pct", "pledge_report_date", "pledge_published_date", "pledge_source",
+    "last_price_date", "price_history_source", "avg_volume_10d", "history_bars_1y", "rs_rating",
+    *_QUARTERLY_COLUMNS,
+)
+_PIT_METRICS = (
+    "score", "sales_cagr_5y", "avg_roe_5y", "pe_ratio", "debt_equity",
+    "cfo_pat_ratio", "market_cap_cr", "promoter_holding", "fii_holding", "dii_holding",
+)
+
+
+def _sql_value(value):
+    """Convert pandas scalars to DBAPI-compatible values, including NULL."""
+    if pd.isna(value):
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat(sep=" ")
+    if hasattr(value, "item"):
+        return value.item()
+    return value
+
+
+def _prepare_snapshot(df_db, batch_id, *, observed_at=None):
+    """Validate source dates and build records before opening a write transaction.
+
+    A live scan supplies observed_at, since its score/price were only available
+    at capture time. Explicit historical imports supply their own per-row
+    as_of_date, which is the date the complete observation was known.
     """
-    Persist point-in-time fundamentals snapshot for audit-safe historical replay.
-    """
-    if df_db.empty or "symbol" not in df_db.columns:
-        return
-
-    raw_as_of = (
-        df_db["as_of_date"].iloc[0]
-        if "as_of_date" in df_db.columns and not df_db["as_of_date"].empty
-        else None
-    )
-    # Hard gate: reject malformed dates at the write boundary
-    as_of_date = strict_normalize_date(raw_as_of) if raw_as_of is not None else _normalize_as_of_date()
-
-    def _to_sql_timestamp(value):
-        if value is None:
-            return None
-        if isinstance(value, datetime):
-            return value.isoformat(sep=" ", timespec="seconds")
-        if hasattr(value, "to_pydatetime"):
-            try:
-                dt_val = value.to_pydatetime()
-                return dt_val.isoformat(sep=" ", timespec="seconds")
-            except Exception:
-                pass
-        return str(value)
-
     records = []
-    for _, row in df_db.iterrows():
-        records.append(
-            (
-                row.get("symbol"),
-                as_of_date,
-                row.get("price"),
-                row.get("sector"),
-                row.get("score"),
-                row.get("sales_cagr_5y"),
-                row.get("avg_roe_5y"),
-                row.get("pe_ratio"),
-                row.get("debt_equity"),
-                row.get("market_cap_cr"),
-                row.get("cfo_pat_ratio"),
-                row.get("high_52w"),
-                row.get("low_52w"),
-                row.get("roce"),
-                row.get("median_pat_growth"),
-                row.get("ret_1m"),
-                row.get("ret_3m"),
-                row.get("ret_6m"),
-                row.get("vol_breakout"),
-                row.get("dist_from_52w_high"),
-                row.get("ml_rank_score"),
-                row.get("promoter_holding"),
-                row.get("fii_holding"),
-                row.get("dii_holding"),
-                row.get("net_margin_pct"),
-                row.get("asset_turnover"),
-                row.get("financial_leverage"),
-                row.get("roa_pct"),
-                _to_sql_timestamp(row.get("updated_at")),
+    metrics = []
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    capture_day = observed_at.date().isoformat() if observed_at is not None else None
+    for row in df_db.to_dict(orient="records"):
+        symbol = row.get("symbol")
+        if not isinstance(symbol, str) or not symbol.strip():
+            raise ValueError("Snapshot requires a valid symbol")
+        source_date = strict_normalize_date(row["as_of_date"])
+        if source_date > (capture_day or today):
+            raise ValueError(f"{symbol}: as_of_date {source_date} is after observation date")
+        report_date = row.get("report_date")
+        if pd.notna(report_date):
+            from modules.pit_auditor import enforce_pit_gate
+
+            report_date = strict_normalize_date(report_date)
+            enforce_pit_gate(
+                source_date, report_date, symbol=symbol,
+                lag_days=60 if report_date[5:7] == "03" else 45,
             )
+        else:
+            report_date = None
+        recorded_at = row.get("updated_at")
+        recorded_day = strict_normalize_date(recorded_at) if pd.notna(recorded_at) else source_date
+        decision_date = capture_day or max(source_date, recorded_day)
+        if decision_date > today:
+            raise ValueError(f"{symbol}: observation date is in the future")
+        if pd.notna(row.get("quarterly_as_of_date")):
+            quarterly_as_of = strict_normalize_date(row["quarterly_as_of_date"])
+            if report_date is None or not report_date <= quarterly_as_of <= decision_date:
+                raise ValueError(f"{symbol}: quarterly source date is inconsistent with the report and observation")
+            row["quarterly_as_of_date"] = quarterly_as_of
+        row.update(
+            as_of_date=decision_date,
+            source_as_of_date=row.get("source_as_of_date", source_date),
+            report_date=report_date,
+            source_updated_at=_sql_value(row.get("updated_at")),
+            batch_id=batch_id,
+        )
+        for field in _PIT_FIELDS:
+            if field not in {
+                "symbol", "sector", "as_of_date", "source_updated_at",
+                "source_as_of_date", "report_date", "batch_id",
+                "pledge_report_date", "pledge_published_date", "pledge_source",
+                "last_price_date", "price_history_source",
+                "quarterly_as_of_date", "quarterly_source",
+            } and pd.notna(row.get(field)):
+                if not math.isfinite(float(row[field])):
+                    raise ValueError(f"{symbol}: non-finite {field}")
+        records.append(tuple(_sql_value(row.get(field)) for field in _PIT_FIELDS))
+        for name in _PIT_METRICS:
+            value = row.get(name)
+            if pd.notna(value) and math.isfinite(float(value)):
+                metrics.append((
+                    symbol, name, float(value), report_date or "",
+                    decision_date, _sql_value(row.get("data_source")) or "ScreenerLive",
+                ))
+    return records, metrics
+
+
+def _persist_snapshot(conn, records, metrics, batch_id):
+    _ensure_fundamentals_pit_table(conn)
+    fields = ", ".join(_PIT_FIELDS)
+    placeholders = ", ".join("?" for _ in _PIT_FIELDS)
+    conn.executemany(
+        f"INSERT OR REPLACE INTO fundamentals_pit ({fields}) VALUES ({placeholders})",
+        records,
+    )
+    if metrics:
+        conn.execute(
+            "INSERT INTO pit_sync_outbox (batch_id, payload) VALUES (?, ?)",
+            (batch_id, json.dumps(metrics, allow_nan=False)),
         )
 
+
+def sync_pending_pit():
+    """Replay durable mirror writes in commit order. Upserts make retries safe."""
+    from modules.pit_auditor import PITDataStore
+
+    def _sync():
+        with closing(get_connection()) as conn, conn:
+            # Serialize drains to prevent an older batch overwriting a newer one.
+            conn.execute("BEGIN IMMEDIATE")
+            pending = conn.execute(
+                "SELECT batch_id, payload FROM pit_sync_outbox ORDER BY rowid"
+            ).fetchall()
+            if not pending:
+                return
+            pit_store = PITDataStore(db_name=str(Path(DB_NAME).with_name("pit_store.db")))
+            try:
+                for batch_id, payload in pending:
+                    pit_store.insert_records(json.loads(payload))
+                    conn.execute("DELETE FROM pit_sync_outbox WHERE batch_id = ?", (batch_id,))
+            finally:
+                pit_store.close()
+
+    try:
+        _run_sqlite_write_with_retry(_sync, "PIT mirror sync")
+    except Exception as exc:
+        # Primary data and pending batches are committed. The next save/startup
+        # retries the mirror, even if the process died after a partial sync.
+        _log.warning(f"PIT mirror sync pending: {exc}")
+
+
+def _write_fundamentals_snapshot(df_db):
+    """Persist explicitly dated historical observations and queue their mirror."""
+    if df_db.empty:
+        return
+    batch_id = uuid4().hex
+    records, metrics = _prepare_snapshot(df_db, batch_id)
+
     def _write():
-        conn = get_connection()
-        try:
-            _ensure_fundamentals_pit_table(conn)
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO fundamentals_pit
-                (
-                    symbol, as_of_date, price, sector, score,
-                    sales_cagr_5y, avg_roe_5y, pe_ratio, debt_equity,
-                    market_cap_cr, cfo_pat_ratio, high_52w, low_52w,
-                    roce, median_pat_growth, ret_1m, ret_3m, ret_6m,
-                    vol_breakout, dist_from_52w_high, ml_rank_score,
-                    promoter_holding, fii_holding, dii_holding,
-                    net_margin_pct, asset_turnover, financial_leverage, roa_pct,
-                    source_updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                records,
-            )
-            conn.commit()
-        finally:
-            conn.close()
+        with closing(get_connection()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _persist_snapshot(conn, records, metrics, batch_id)
 
     _run_sqlite_write_with_retry(_write, "fundamentals_pit snapshot upsert")
-
-    # --- Phase 4.2: PIT Auditor sanitize() integration ---
-    try:
-        from modules.pit_auditor import PITDataStore
-        from modules.pit_auditor import sanitize as pit_sanitize
-
-        # Build a mini-DataFrame with report_date/as_of_date for PIT validation
-        df_audit = df_db.copy()
-        if "report_date" not in df_audit.columns:
-            df_audit["report_date"] = df_audit.get("updated_at", as_of_date)
-        if "as_of_date" not in df_audit.columns:
-            df_audit["as_of_date"] = as_of_date
-
-        pre_count = len(df_audit)
-        df_audit = pit_sanitize(df_audit)
-        post_count = len(df_audit)
-        if pre_count > post_count:
-            _log.info(f"PIT sanitize: dropped {pre_count - post_count} look-ahead violating rows.")
-
-        pit_store = PITDataStore()
-        for _, row in df_audit.iterrows():
-            sym = row.get("symbol")
-            if not sym:
-                continue
-
-            source = "ScreenerLive"
-            report_dt = str(row.get("updated_at", as_of_date))
-
-            metrics = {
-                "score": row.get("score"),
-                "sales_cagr_5y": row.get("sales_cagr_5y"),
-                "avg_roe_5y": row.get("avg_roe_5y"),
-                "pe_ratio": row.get("pe_ratio"),
-                "debt_equity": row.get("debt_equity"),
-                "cfo_pat_ratio": row.get("cfo_pat_ratio"),
-                "market_cap_cr": row.get("market_cap_cr"),
-                "promoter_holding": row.get("promoter_holding"),
-                "fii_holding": row.get("fii_holding"),
-                "dii_holding": row.get("dii_holding"),
-            }
-
-            for m_name, m_val in metrics.items():
-                if m_val is not None:
-                    pit_store.insert_record(
-                        sym, m_name, float(m_val), report_dt, as_of_date, source
-                    )
-        pit_store.close()
-    except Exception as e:
-        _log.warning(f"Warning: PITDataStore sync failed: {e}")
+    sync_pending_pit()
 
 
 def _backfill_fundamentals_pit_from_multibaggers():
-    """
-    One-time migration helper:
-    if PIT table is empty but multibaggers has rows, seed PIT from latest universe.
-    """
-    conn = get_connection()
-    try:
+    """Seed an empty history from current picks with recorded capture dates."""
+    with closing(get_connection()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         if not _table_exists(conn, "multibaggers"):
             return
         _ensure_fundamentals_pit_table(conn)
-
-        pit_count = conn.execute("SELECT COUNT(*) FROM fundamentals_pit").fetchone()[0]
-        if pit_count > 0:
+        if conn.execute("SELECT COUNT(*) FROM fundamentals_pit").fetchone()[0]:
             return
 
-        source = pd.read_sql(
-            """
-            SELECT symbol, price, sector, score, sales_cagr_5y, avg_roe_5y,
-                   pe_ratio, debt_equity, market_cap_cr, cfo_pat_ratio,
-                   as_of_date, updated_at
-            FROM multibaggers
-            """,
-            conn,
-        )
-        if source.empty:
-            return
+        source = pd.read_sql("SELECT * FROM multibaggers", conn)
+        batch_id = uuid4().hex
+        records = []
+        metrics = []
+        for row in source.to_dict(orient="records"):
+            try:
+                capture = strict_normalize_date(row.get("updated_at"))
+                source_date = row.get("as_of_date")
+                known_date = strict_normalize_date(source_date) if pd.notna(source_date) else capture
+                if known_date > capture:
+                    raise ValueError("source date after capture")
+                row.update(
+                    as_of_date=capture,
+                    source_as_of_date=known_date if pd.notna(source_date) else None,
+                )
+                new_records, new_metrics = _prepare_snapshot(pd.DataFrame([row]), batch_id)
+                records.extend(new_records)
+                metrics.extend(new_metrics)
+            except ValueError as exc:
+                _log.warning(f"Skipping legacy history seed for {row.get('symbol')}: {exc}")
+        if records:
+            _persist_snapshot(conn, records, metrics, batch_id)
 
-        source["as_of_date"] = source["as_of_date"].apply(_normalize_as_of_date)
-        records = [
-            (
-                row["symbol"],
-                row["as_of_date"],
-                row.get("price"),
-                row.get("sector"),
-                row.get("score"),
-                row.get("sales_cagr_5y"),
-                row.get("avg_roe_5y"),
-                row.get("pe_ratio"),
-                row.get("debt_equity"),
-                row.get("market_cap_cr"),
-                row.get("cfo_pat_ratio"),
-                str(row.get("updated_at")) if row.get("updated_at") is not None else None,
-            )
-            for _, row in source.iterrows()
-        ]
 
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO fundamentals_pit
-            (
-                symbol, as_of_date, price, sector, score,
-                sales_cagr_5y, avg_roe_5y, pe_ratio, debt_equity,
-                market_cap_cr, cfo_pat_ratio, source_updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            records,
-        )
-        conn.commit()
-    finally:
-        conn.close()
+# Older snapshots may have used a filing date for live scores. The timestamp
+# bounds availability of those rows until historical reconciliation is complete.
+_PIT_AVAILABLE_DATE = "MAX(as_of_date, COALESCE(DATE(source_updated_at), as_of_date))"
+_PIT_VALID_CAPTURE = """(
+    source_updated_at IS NULL OR (
+        DATE(source_updated_at) IS NOT NULL
+        AND (batch_id IS NOT NULL OR DATE(source_updated_at) >= as_of_date)
+    )
+)"""
 
 
 def get_fundamentals_snapshot_as_of(symbol, as_of_date=None):
-    target_date = _normalize_as_of_date(as_of_date)
-    conn = get_connection()
-    try:
+    target_date = strict_normalize_date(as_of_date) if as_of_date is not None else _normalize_as_of_date()
+    with closing(get_connection()) as conn, conn:
         _ensure_fundamentals_pit_table(conn)
-        query = """
-            SELECT *
-            FROM fundamentals_pit
-            WHERE symbol = ? AND as_of_date <= ?
-            ORDER BY as_of_date DESC
-            LIMIT 1
-        """
-        df = pd.read_sql(query, conn, params=(symbol, target_date))
-        if df.empty:
-            return None
-        return df.iloc[0].to_dict()
-    finally:
-        conn.close()
+        df = pd.read_sql(
+            f"""SELECT * FROM fundamentals_pit
+                WHERE symbol = ? AND {_PIT_VALID_CAPTURE}
+                  AND {_PIT_AVAILABLE_DATE} <= ?
+                ORDER BY {_PIT_AVAILABLE_DATE} DESC, as_of_date DESC
+                LIMIT 1""",
+            conn, params=(symbol, target_date),
+        )
+    return None if df.empty else df.iloc[0].to_dict()
 
 
 def load_fundamentals_universe_as_of(as_of_date=None):
-    """
-    Load full universe snapshot at latest available date <= as_of_date.
-    Returns: (dataframe, snapshot_date)
-    """
-    target_date = _normalize_as_of_date(as_of_date)
-    conn = get_connection()
-    try:
+    """Latest available observation per symbol and latest availability date."""
+    target_date = strict_normalize_date(as_of_date) if as_of_date is not None else _normalize_as_of_date()
+    with closing(get_connection()) as conn, conn:
         _ensure_fundamentals_pit_table(conn)
-        snapshot_df = pd.read_sql(
-            """
-            SELECT MAX(as_of_date) as snapshot_date
-            FROM fundamentals_pit
-            WHERE as_of_date <= ?
-            """,
-            conn,
-            params=(target_date,),
-        )
-        snapshot_date = snapshot_df.iloc[0]["snapshot_date"]
-        if not snapshot_date:
-            return pd.DataFrame(), None
         universe = pd.read_sql(
-            "SELECT * FROM fundamentals_pit WHERE as_of_date = ?",
-            conn,
-            params=(snapshot_date,),
+            f"""WITH ranked AS (
+                    SELECT *, {_PIT_AVAILABLE_DATE} AS available_date,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY symbol
+                               ORDER BY {_PIT_AVAILABLE_DATE} DESC, as_of_date DESC
+                           ) AS snapshot_rank
+                    FROM fundamentals_pit
+                    WHERE {_PIT_VALID_CAPTURE} AND {_PIT_AVAILABLE_DATE} <= ?
+                )
+                SELECT * FROM ranked WHERE snapshot_rank = 1 ORDER BY symbol""",
+            conn, params=(target_date,),
         )
-        return universe, snapshot_date
-    finally:
-        conn.close()
+    if universe.empty:
+        return universe.drop(columns=["snapshot_rank", "available_date"]), None
+    snapshot_date = universe["available_date"].max()
+    return universe.drop(columns=["snapshot_rank", "available_date"]), snapshot_date
 
 
 def prune_fundamentals_pit_retention(keep_days=PIT_RETENTION_DAYS):
@@ -528,7 +566,7 @@ _FUNDAMENTAL_FIELDS = [
 ]
 
 
-def _detect_score_drift(df_new: "pd.DataFrame"):
+def _detect_score_drift(df_new: "pd.DataFrame", conn):
     """Compare new scores against existing DB and log drift alerts.
 
     Triggered before save_multibaggers writes. Any stock whose score
@@ -538,90 +576,83 @@ def _detect_score_drift(df_new: "pd.DataFrame"):
     if "symbol" not in df_new.columns or "score" not in df_new.columns:
         return
 
-    try:
-        conn = get_connection()
+    if not _table_exists(conn, "multibaggers"):
+        return
+
+    existing = pd.read_sql(
+        f"SELECT symbol, score, {', '.join(_FUNDAMENTAL_FIELDS)} FROM multibaggers",
+        conn,
+    )
+    if existing.empty:
+        return
+
+    # Ensure score_drift_alerts table exists
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS score_drift_alerts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            symbol TEXT NOT NULL,
+            old_score REAL,
+            new_score REAL,
+            drift_points REAL,
+            fundamental_changed INTEGER DEFAULT 0,
+            alert_status TEXT DEFAULT 'OPEN',
+            detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
+    merged = df_new.merge(
+        existing, on="symbol", how="inner", suffixes=("_new", "_old")
+    )
+    if merged.empty:
+        return
+
+    drift_records = []
+    for _, row in merged.iterrows():
+        old_score = row.get("score_old")
+        new_score = row.get("score_new")
+        if old_score is None or new_score is None:
+            continue
+
         try:
-            if not _table_exists(conn, "multibaggers"):
-                return
+            drift = abs(float(new_score) - float(old_score))
+        except (TypeError, ValueError):
+            continue
 
-            existing = pd.read_sql(
-                f"SELECT symbol, score, {', '.join(_FUNDAMENTAL_FIELDS)} FROM multibaggers",
-                conn,
-            )
-            if existing.empty:
-                return
+        if not math.isfinite(drift) or drift <= SCORE_DRIFT_THRESHOLD:
+            continue
 
-            # Ensure score_drift_alerts table exists
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS score_drift_alerts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    symbol TEXT NOT NULL,
-                    old_score REAL,
-                    new_score REAL,
-                    drift_points REAL,
-                    fundamental_changed INTEGER DEFAULT 0,
-                    alert_status TEXT DEFAULT 'OPEN',
-                    detected_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                )
-            """)
-
-            merged = df_new.merge(
-                existing, on="symbol", how="inner", suffixes=("_new", "_old")
-            )
-            if merged.empty:
-                return
-
-            drift_records = []
-            for _, row in merged.iterrows():
-                old_score = row.get("score_old")
-                new_score = row.get("score_new")
-                if old_score is None or new_score is None:
-                    continue
-
+        # Check if any fundamental field changed significantly
+        fundamental_changed = 0
+        for f in _FUNDAMENTAL_FIELDS:
+            old_val = row.get(f"{f}_old")
+            new_val = row.get(f"{f}_new") if f"{f}_new" in row.index else row.get(f)
+            if old_val is not None and new_val is not None:
                 try:
-                    drift = abs(float(new_score) - float(old_score))
+                    if abs(float(new_val) - float(old_val)) > 0.01:
+                        fundamental_changed = 1
+                        break
                 except (TypeError, ValueError):
                     continue
 
-                if drift <= SCORE_DRIFT_THRESHOLD:
-                    continue
+        drift_records.append((
+            row["symbol"],
+            float(old_score),
+            float(new_score),
+            round(drift, 2),
+            fundamental_changed,
+        ))
 
-                # Check if any fundamental field changed significantly
-                fundamental_changed = 0
-                for f in _FUNDAMENTAL_FIELDS:
-                    old_val = row.get(f"{f}_old")
-                    new_val = row.get(f"{f}_new") if f"{f}_new" in row.index else row.get(f)
-                    if old_val is not None and new_val is not None:
-                        try:
-                            if abs(float(new_val) - float(old_val)) > 0.01:
-                                fundamental_changed = 1
-                                break
-                        except (TypeError, ValueError):
-                            continue
+    if drift_records:
+        conn.executemany(
+            """INSERT INTO score_drift_alerts
+               (symbol, old_score, new_score, drift_points, fundamental_changed)
+               VALUES (?, ?, ?, ?, ?)""",
+            drift_records,
+        )
+        unexplained = sum(1 for r in drift_records if r[4] == 0)
+        _log.info(f"Score drift: {len(drift_records)} alerts "
+            f"({unexplained} unexplained by fundamentals)")
 
-                drift_records.append((
-                    row["symbol"],
-                    float(old_score),
-                    float(new_score),
-                    round(drift, 2),
-                    fundamental_changed,
-                ))
-
-            if drift_records:
-                conn.executemany(
-                    """INSERT INTO score_drift_alerts
-                       (symbol, old_score, new_score, drift_points, fundamental_changed)
-                       VALUES (?, ?, ?, ?, ?)""",
-                    drift_records,
-                )
-                conn.commit()
-                unexplained = sum(1 for r in drift_records if r[4] == 0)
-                _log.info(f"Score drift: {len(drift_records)} alerts "
-                    f"({unexplained} unexplained by fundamentals)")
-        finally:
-            conn.close()
-    except Exception as exc:
-        _log.warning(f"Warning: Score drift detection failed: {exc}")
 
 # ── Database Initialization ──────────────────────────────────────────────────
 
@@ -843,8 +874,9 @@ def init_db():
 
     conn.commit()
     conn.close()
-    _ensure_runtime_schema()
+    _run_sqlite_write_with_retry(_ensure_runtime_schema, "runtime schema")
     _backfill_fundamentals_pit_from_multibaggers()
+    sync_pending_pit()
     prune_fundamentals_pit_retention()
     _log.info("Database initialized via db/repository.py.")
 
@@ -863,14 +895,19 @@ def save_multibaggers(df, *, replace_existing: bool = False):
         conn_exists.close()
     if not has_multibaggers:
         init_db()
-    _ensure_runtime_schema()
+    _run_sqlite_write_with_retry(_ensure_runtime_schema, "runtime schema")
 
-    # Add timestamp
-    df["updated_at"] = datetime.now()
-    if "As_Of_Date" in df.columns:
-        df["As_Of_Date"] = df["As_Of_Date"].apply(_normalize_as_of_date)
-    else:
-        df["As_Of_Date"] = _normalize_as_of_date()
+    df = df.copy().reset_index(drop=True)
+    observed_at = datetime.now(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
+    capture_day = observed_at.date().isoformat()
+    df["updated_at"] = observed_at
+    # Missing provider dates retain NULL provenance. A supplied malformed
+    # date must never silently become today's date.
+    source_dates = df.get("As_Of_Date", pd.Series(None, index=df.index, dtype=object))
+    source_dates = source_dates.map(
+        lambda value: strict_normalize_date(value) if pd.notna(value) else None
+    )
+    df["As_Of_Date"] = source_dates.fillna(capture_day)
 
     # Select cols matching schema
     cols = [
@@ -928,17 +965,38 @@ def save_multibaggers(df, *, replace_existing: bool = False):
         "High_52W",
         "Low_52W",
         "Pledge_Pct",
+        "Pledge_Report_Date",
+        "Pledge_Published_Date",
+        "Pledge_Source",
         "Piotroski_Score",
         "SHAP_Top_Drivers",
         "OCF_Yield%",
         "Earnings_Velocity_QoQ%",
         "Earnings_Velocity_YoY%",
+        "Quarter_End",
+        "Quarterly_As_Of_Date",
+        "Quarterly_Source",
+        "Quarterly_Date_Estimated",
+        "Qtr_Sales_YoY%",
+        "Qtr_Sales_YoY_Prev%",
+        "Qtr_PAT_YoY_Prev%",
+        "Qtr_PAT_Cr",
+        "Qtr_PAT_Year_Ago_Cr",
+        "Qtr_NPM%",
+        "Qtr_NPM_Year_Ago%",
+        "Qtr_OPM%",
+        "Qtr_OPM_Year_Ago%",
+        "Margin_Expansion_Slope",
         "ROCE%",
         "Median_PAT_Growth_5Y%",
         "ml_rank_score",
         "Ret_1M",
         "Ret_3M",
         "Ret_6M",
+        "Avg_Volume_10D",
+        "Last_Price_Date",
+        "Price_History_Source",
+        "History_Bars_1Y",
         "Vol_Breakout",
         "Dist_From_52W_High",
         "Revenue_CAGR_3Y",
@@ -972,100 +1030,90 @@ def save_multibaggers(df, *, replace_existing: bool = False):
     if "down_from_52w" in df_db.columns:  # legacy duplicate column read by older consumers
         df_db["down_from_52w_high"] = df_db["down_from_52w"]
 
-    # Preserve existing last_audited timestamps
-    try:
-        conn_read = get_connection()
-        try:
-            existing_audit = pd.read_sql("SELECT symbol, last_audited FROM multibaggers", conn_read)
-        finally:
-            conn_read.close()
-        if "last_audited" not in df_db.columns:
-            df_db = df_db.merge(existing_audit, on="symbol", how="left")
-        else:
-            if df_db["last_audited"].isnull().all():
-                df_db = df_db.drop(columns=["last_audited"])
-                df_db = df_db.merge(existing_audit, on="symbol", how="left")
-    except Exception as e:
-        _log.warning(f"Warning preserving audit logs: {e}")
-
-    # Outlier Protection — centralized DQ gates (replaces inline .clip())
+    # Outlier protection before writing either the current or historical row.
     from modules.dq_gates import validate_dataframe as _validate_df
+
     df_db = _validate_df(df_db)
-
-    # De-duplicate
     df_db = df_db.drop_duplicates(subset=["symbol"], keep="first")
+    batch_id = uuid4().hex
+    snapshot = df_db.assign(
+        source_as_of_date=source_dates.loc[df_db.index],
+        report_date=df.get("Quarter_End", df.get("report_date")),
+    )
+    records, metrics = _prepare_snapshot(snapshot, batch_id, observed_at=observed_at)
+    # Current rows expose provider availability. The historical snapshot
+    # separately retains the observation day even when the source is unknown.
+    df_db["as_of_date"] = source_dates.loc[df_db.index]
 
-    # Phase 4.1: Score drift detection before write
-    _detect_score_drift(df_db)
+    # Collect penalties once, for the same rows we are actually persisting.
+    penalty_records = []
+    if "factor_penalties" in df.columns:
+        import ast
+
+        for index in df_db.index:
+            penalties = df.loc[index, "factor_penalties"]
+            if isinstance(penalties, str):
+                try:
+                    penalties = ast.literal_eval(penalties)
+                except (ValueError, SyntaxError):
+                    penalties = []
+            if isinstance(penalties, list):
+                penalty_records.extend(
+                    (df_db.loc[index, "symbol"], p.get("name"), p.get("value"))
+                    for p in penalties
+                )
 
     def _write_all():
-        conn_write = get_connection()
-        try:
-            cursor = conn_write.cursor()
-            symbols_to_update = df_db["symbol"].tolist()
+        with closing(get_connection()) as conn_write, conn_write:
+            conn_write.execute("BEGIN IMMEDIATE")
+
+            # Preserve audit marks and compare scores against the state locked
+            # for this replacement, including when another scan saves at once.
+            existing_audit = pd.read_sql("SELECT symbol, last_audited FROM multibaggers", conn_write)
+            current = df_db.merge(existing_audit, on="symbol", how="left")
+            _detect_score_drift(current, conn_write)
+
+            symbols_to_update = current["symbol"].tolist()
             if replace_existing:
-                cursor.execute("DELETE FROM multibaggers")
-            elif symbols_to_update:
-                placeholders = ", ".join(["?"] * len(symbols_to_update))
-                cursor.execute(
-                    f"DELETE FROM multibaggers WHERE symbol IN ({placeholders})", symbols_to_update
+                conn_write.execute("DELETE FROM multibaggers")
+            else:
+                conn_write.executemany(
+                    "DELETE FROM multibaggers WHERE symbol = ?",
+                    [(symbol,) for symbol in symbols_to_update],
                 )
 
-            conn_write.commit()
-            df_db.to_sql("multibaggers", conn_write, if_exists="append", index=False)
+            # pandas.to_sql commits internally when given a sqlite3 connection.
+            # Execute inserts directly so every write rolls back together.
+            columns = ", ".join(f'"{name}"' for name in current.columns)
+            placeholders = ", ".join("?" for _ in current.columns)
+            conn_write.executemany(
+                f"INSERT INTO multibaggers ({columns}) VALUES ({placeholders})",
+                [tuple(_sql_value(value) for value in row) for row in current.itertuples(index=False, name=None)],
+            )
 
-            # Persist Score History
-            if "score" in df_db.columns and "symbol" in df_db.columns:
-                history_records = []
-                for _, row in df_db.iterrows():
-                    history_records.append(
-                        (row["symbol"], row.get("score"), row.get("price"), row.get("pe_ratio"))
-                    )
-                cursor.executemany(
-                    """
-                    INSERT INTO score_history (symbol, total_score, close_price, pe_ratio)
-                    VALUES (?, ?, ?, ?)
-                """,
-                    history_records,
+            if "score" in current.columns:
+                history = [
+                    (row["symbol"], _sql_value(row.get("score")),
+                     _sql_value(row.get("price")), _sql_value(row.get("pe_ratio")))
+                    for row in current.to_dict(orient="records")
+                ]
+                conn_write.executemany(
+                    """INSERT INTO score_history (symbol, total_score, close_price, pe_ratio)
+                       VALUES (?, ?, ?, ?)""",
+                    history,
                 )
 
-            # Persist Factor Penalties
-            if "factor_penalties" in df.columns and "Symbol" in df.columns:
-                import ast
+            if penalty_records:
+                conn_write.executemany(
+                    """INSERT INTO factor_penalties (symbol, penalty_name, penalty_value)
+                       VALUES (?, ?, ?)""",
+                    penalty_records,
+                )
 
-                penalty_records = []
-                for _, row in df.iterrows():
-                    symbol = row["Symbol"]
-                    penalties = row.get("factor_penalties", [])
-
-                    if isinstance(penalties, str):
-                        try:
-                            penalties = ast.literal_eval(penalties)
-                        except Exception:
-                            penalties = []
-
-                    if isinstance(penalties, list):
-                        for p in penalties:
-                            penalty_records.append((symbol, p.get("name"), p.get("value")))
-                if penalty_records:
-                    cursor.executemany(
-                        """
-                        INSERT INTO factor_penalties (symbol, penalty_name, penalty_value)
-                        VALUES (?, ?, ?)
-                    """,
-                        penalty_records,
-                    )
-
-            conn_write.commit()
-        finally:
-            conn_write.close()
+            _persist_snapshot(conn_write, records, metrics, batch_id)
 
     _run_sqlite_write_with_retry(_write_all, "save_multibaggers")
-    _write_fundamentals_snapshot(df_db)
-    try:
-        prune_fundamentals_pit_retention()
-    except Exception as exc:
-        _log.warning(f"Warning: PIT retention prune skipped: {exc}")
+    sync_pending_pit()
     _log.info("Saved Multibaggers to DB (Schema Preserved).")
 
 

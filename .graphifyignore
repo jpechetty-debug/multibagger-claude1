@@ -1,11 +1,38 @@
-# Generated/runtime content
-**/runtime/claude-mem/
-**/runtime/claude-mem/**
-**/.agent/
-**/.agent/**
-**/backups/
-**/backups/**
-
-# Archived duplicate of the active project
-multibagger-claude1-fixed/
+# Root index covers application code, tests, scripts and build configuration.
+# Both legacy entry points are imported by the active application.
 multibagger-claude1-fixed/**
+tools/**
+temp_extract/**
+design-system/**
+**/.agent/**
+**/.agents/**
+**/.claude/**
+**/.codex/**
+**/.codegraph/**
+**/graphify-out/**
+**/codegraph.json
+
+# Generated results, local state and exported data
+**/runtime/**
+**/backups/**
+**/scratch/**
+**/reports/**
+**/reports_cache/**
+**/logs/**
+**/artifacts/**
+**/numba_cache/**
+**/ablation_report.json
+**/package-lock.json
+Newmultibagger-main/ops/institutional_daily_scorecard.json
+Newmultibagger-main/validation/shap.json
+Newmultibagger-main/validation/trust.json
+
+# Data-only JSON that Graphify cannot map to code symbols
+Newmultibagger-main/models/schema.json
+Newmultibagger-main/modules/intelligence/analyst_consensus.json
+Newmultibagger-main/ops/institutional_gate_rubric.json
+
+# Keep the default graph reproducible with local AST extraction.
+**/*.md
+**/*.txt
+**/*.html

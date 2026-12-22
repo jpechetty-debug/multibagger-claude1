@@ -11,17 +11,12 @@ DATE_FORMATS = ("%Y-%m-%d", "%d-%b-%Y", "%d/%m/%Y", "%Y/%m/%d", "%Y%m%d")
 
 def normalize_date(value=None, *, default: str | None = None) -> str | None:
     """Normalize date-like values to ISO YYYY-MM-DD."""
-    if value is None:
+    if value is None or pd.isna(value):
         return default
     if isinstance(value, datetime):
         return value.date().isoformat()
     if isinstance(value, date):
         return value.isoformat()
-    if isinstance(value, pd.Timestamp):
-        if pd.isna(value):
-            return default
-        return value.date().isoformat()  # type: ignore
-
     text = str(value).strip()
     if not text:
         return default
@@ -56,9 +51,21 @@ def strict_normalize_date(value) -> str:
     Unlike normalize_date, this never silently defaults. Use at write
     boundaries to reject garbage dates before they reach the DB.
     """
-    if value is None:
+    if value is None or pd.isna(value):
         raise ValueError("as_of_date must not be None")
-    result = normalize_date(value, default=None)
-    if result is None:
-        raise ValueError(f"Cannot parse as_of_date: {value!r}")
-    return result
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text = str(value).strip()
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).date().isoformat()
+    except ValueError:
+        pass
+    # Unlike the compatibility parser, require a complete absolute date.
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    raise ValueError(f"Cannot parse as_of_date: {value!r}")

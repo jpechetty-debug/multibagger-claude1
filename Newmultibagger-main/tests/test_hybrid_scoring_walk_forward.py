@@ -68,6 +68,7 @@ def _make_wf_frame(
                 {
                     "symbol":         symbol,
                     "as_of_date":     as_of_date,
+                    "label_end_date": as_of_date + pd.DateOffset(months=3, days=1),
                     "score":          float(score),
                     "forward_return": score / 1000.0 + rng.normal(0, 0.001),
                 }
@@ -186,7 +187,10 @@ class TestWalkForwardValidate:
         monkeypatch.setattr(hybrid_scoring, "_make_xgb_regressor", lambda: _ScoreEchoRegressor())
         metrics = walk_forward_validate(_make_wf_frame(n_quarters=6), min_train_rows=4, min_train_periods=2)
         assert metrics["status"] == "OK"
-        assert metrics["folds"] == 4
+        assert metrics["folds"] == 3
+        for window in metrics["windows"]:
+            assert pd.Timestamp(window["train_label_end"]) < pd.Period(window["test_period"]).start_time
+            assert window["purged_rows"] == 3
 
     def test_perfect_signal_ic_near_one(self, monkeypatch):
         monkeypatch.setattr(hybrid_scoring, "_make_xgb_regressor", lambda: _ScoreEchoRegressor())
@@ -212,6 +216,7 @@ class TestWalkForwardValidate:
         df = _make_wf_frame()
         holdout_rows = df.copy()
         holdout_rows["as_of_date"] = pd.to_datetime("2019-06-30")
+        holdout_rows["label_end_date"] = pd.to_datetime("2019-09-30")
         combined = pd.concat([df, holdout_rows], ignore_index=True)
         metrics = walk_forward_validate(combined, min_train_rows=4, min_train_periods=2)
         assert metrics["holdout_rows_excluded"] == len(holdout_rows)

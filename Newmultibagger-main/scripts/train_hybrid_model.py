@@ -33,7 +33,7 @@ except Exception:
 
 def _print_json(obj: dict, label: str = "") -> None:
     if label:
-        print(f"\n── {label} ──")
+        print(f"\n{label}")
     print(json.dumps(obj, indent=2, default=str))
 
 
@@ -66,7 +66,12 @@ Examples
     parser.add_argument("--dry-run",    action="store_true", help="Print status without training")
     parser.add_argument("--status",     action="store_true", help="Print last training metadata and walk-forward report")
     parser.add_argument("--importance", action="store_true", help="Print feature importances from trained model")
+    parser.add_argument("--reconciled-db", type=Path, help="Use the Phase 1 reconciled review database for validation")
+    parser.add_argument("--dataset-dir", type=Path, default=PROJECT_ROOT / "runtime" / "ml-validation",
+                        help="Directory for rebuilt validation features, labels and report")
     args = parser.parse_args()
+    if args.reconciled_db and not args.validate:
+        parser.error("--reconciled-db requires --validate")
 
     # ── Ensure runtime/models dir exists ──────────────────────────────────────
     model_dir = PROJECT_ROOT / "runtime" / "models"
@@ -88,7 +93,8 @@ Examples
         run_automated_training,
     )
 
-    initialize_ml_metadata()
+    if not (args.validate or args.optimize):
+        initialize_ml_metadata()
 
     # ── --status ──────────────────────────────────────────────────────────────
     if args.status:
@@ -146,42 +152,39 @@ Examples
 
     # ── --validate ────────────────────────────────────────────────────────────
     if args.validate:
-        if not model_is_trained():
-            print("No model found. Run --bootstrap or --force first.")
-            sys.exit(1)
+        import duckdb
 
-        import pandas as pd
+        from modules.scoring.ml_score import TARGET_HORIZON_MONTHS, _build_training_frame
+        from modules.scoring.walk_forward import _save_walk_forward_report
+        from modules.target_engineering import load_pit_with_features
 
-        from modules.data_layer.db_utils import get_db_connection
-
-        try:
-            with get_db_connection("stocks.db") as conn:
-                df = pd.read_sql(
-                    """
-                    SELECT symbol, as_of_date, price AS pit_price,
-                           score, sales_cagr_5y, avg_roe_5y, pe_ratio,
-                           debt_equity, cfo_pat_ratio, market_cap_cr,
-                           ret_1m, ret_3m, ret_6m,
-                           vol_breakout, dist_from_52w_high, roce
-                    FROM fundamentals_pit
-                    """,
-                    conn,
-                )
-        except Exception as exc:
-            print(f"Could not load PIT data: {exc}")
-            sys.exit(1)
-
-        if df.empty:
-            print("No PIT data available — cannot validate.")
-            sys.exit(1)
-
-        # Use score proxy as forward_return for validation (same as bootstrap)
-        df["forward_return"] = (
-            (df["score"] - df["score"].min())
-            / max(df["score"].max() - df["score"].min(), 1.0)
-        ) - 0.5
-
-        report = walk_forward_validate(df)
+        raw = (load_pit_with_features(str(args.reconciled_db.resolve()), reconciled=True)
+               if args.reconciled_db else load_pit_with_features())
+        labeled = _build_training_frame(raw)
+        report = walk_forward_validate(labeled)
+        report.update({
+            "source": str(args.reconciled_db) if args.reconciled_db else "runtime/stocks.db",
+            "source_rows": raw.attrs.get("source_rows", len(raw)),
+            "eligible_snapshots": len(raw),
+            "labeled_rows": len(labeled),
+            "horizon_months": TARGET_HORIZON_MONTHS,
+            "model_promoted": False,
+            "dataset_coverage": labeled.attrs.get("coverage", {}),
+            "is_bootstrap": (load_walk_forward_report() or {}).get("is_bootstrap", False),
+        })
+        args.dataset_dir.mkdir(parents=True, exist_ok=True)
+        # DuckDB is part of the application requirements and writes Parquet
+        # directly, including empty datasets without an optional Arrow wheel.
+        with duckdb.connect() as conn:
+            for filename, frame in (
+                ("verified_features.parquet", raw),
+                ("labeled_returns.parquet", labeled),
+            ):
+                conn.register("validation_data", frame.assign(symbol=frame["symbol"].astype("string")))
+                conn.execute("COPY validation_data TO ? (FORMAT PARQUET)", [str(args.dataset_dir / filename)])
+        (args.dataset_dir / "walk_forward.json").write_text(
+            json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+        _save_walk_forward_report(report)
         _print_json(report, "Walk-Forward Validation Report")
         sys.exit(0)
 
@@ -189,33 +192,13 @@ Examples
     if args.optimize:
         logger.info("Running Optuna hyperparameter optimization…")
         try:
-            import pandas as pd
+            from modules.scoring.ml_score import _build_training_frame, optuna_optimize
+            from modules.target_engineering import load_pit_with_features
 
-            from modules.data_layer.db_utils import get_db_connection
-            from modules.scoring.ml_score import optuna_optimize
-
-            with get_db_connection("stocks.db") as conn:
-                df = pd.read_sql(
-                    """
-                    SELECT symbol, as_of_date, price AS pit_price,
-                           score, sales_cagr_5y, avg_roe_5y, pe_ratio,
-                           debt_equity, cfo_pat_ratio, market_cap_cr,
-                           ret_1m, ret_3m, ret_6m,
-                           vol_breakout, dist_from_52w_high, roce
-                    FROM fundamentals_pit
-                    """,
-                    conn,
-                )
-
-            if df.empty or len(df) < 20:
-                print(f"Not enough PIT data for optimization ({len(df)} rows, need 20+).")
+            df = _build_training_frame(load_pit_with_features())
+            if len(df) < 20:
+                print(f"Not enough mature labeled rows for optimization ({len(df)} rows, need 20+).")
                 sys.exit(1)
-
-            # Use score proxy as forward_return
-            df["forward_return"] = (
-                (df["score"] - df["score"].min())
-                / max(df["score"].max() - df["score"].min(), 1.0)
-            ) - 0.5
 
             best_params = optuna_optimize(
                 df, n_trials=args.n_trials, cv_folds=3, timeout_seconds=600

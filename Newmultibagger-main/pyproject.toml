@@ -101,4 +101,12 @@ warn_unused_ignores = true
 disallow_untyped_defs = false
 ignore_missing_imports = true
 check_untyped_defs = true
-files = ["modules/scoring.py", "modules/retry_utils.py", "db/"]
+files = ["modules/scoring", "modules/retry_utils.py", "db/"]
+
+# Preserve application-relative source paths in CI coverage XML.
+[tool.coverage.run]
+source = ["."]
+relative_files = true
+
+[tool.coverage.report]
+include = ["app_routes/*", "backtest/*", "db/*", "modules/*", "research/*", "worker/*"]

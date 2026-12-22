@@ -22,8 +22,16 @@ export const SignalCard = forwardRef<HTMLDivElement, SignalCardProps>(function S
   const scoreWidth = Math.max(0, Math.min(signal.score, 100))
 
   const dq = signal.dataQuality ?? 100
-  const isReliable = dq >= 90
+  const isReliable = dq >= 90 && signal.freshnessStatus === 'FRESH'
   const hasFlags = (signal.dataQualityFlags ?? '').length > 0
+  const evidence = signal.raw
+  const tradedValue = evidence.avg_volume_10d == null ? null : signal.price * evidence.avg_volume_10d / 1e7
+  const pledge = evidence.pledge_source && evidence.pledge_report_date && evidence.pledge_pct != null
+    ? `${evidence.pledge_pct.toLocaleString('en-IN', { maximumFractionDigits: 4 })}% · ${evidence.pledge_report_date.slice(0, 10)}`
+    : 'Unverified'
+  const percent = (value?: number | null, unit = '%') => value == null ? 'Unavailable' : `${value >= 0 ? '+' : ''}${value.toFixed(1)}${unit}`
+  const statementBasis = evidence.quarterly_source === 'screener_in_standalone' ? 'Standalone'
+    : evidence.quarterly_source === 'screener_in_consolidated' ? 'Consolidated' : null
 
   // Sparkline fetch is gated on this inner element's visibility, kept
   // separate from the forwarded `ref` above so the existing forwardRef
@@ -84,6 +92,21 @@ export const SignalCard = forwardRef<HTMLDivElement, SignalCardProps>(function S
             >
               {badgeLabel}
             </div>
+            <div className="text-[9px] text-brand-text-dim font-mono" title={signal.freshnessReason}>
+              {signal.freshnessStatus}
+              {signal.freshnessAgeDays != null ? ` · ${signal.freshnessAgeDays}d` : ''}
+            </div>
+            {signal.pickStatus && (
+              <div className="text-[10px] font-mono text-right text-brand-text-dim" title={signal.pickReasons?.join(' · ')}>
+                {signal.pickStatus === 'READY' ? 'Screen passed' : signal.pickStatus === 'WATCH' ? 'Research candidate' : 'Outside screen'}
+                {signal.pickScore != null && ` · ${signal.pickScore.toFixed(1)}`}
+              </div>
+            )}
+            {!signal.buyEligible && (
+              <span className="text-[9px] text-brand-rose text-right" title={signal.freshnessReason}>
+                {signal.freshnessReason}
+              </span>
+            )}
             {hasFlags && (
               <div className="flex items-center gap-1 text-[8px] font-mono font-bold uppercase tracking-tighter text-brand-rose bg-brand-rose/10 px-1.5 py-0.5 rounded border border-brand-rose/20">
                 <ShieldAlert className="w-2.5 h-2.5" />
@@ -92,6 +115,12 @@ export const SignalCard = forwardRef<HTMLDivElement, SignalCardProps>(function S
             )}
           </div>
         </div>
+
+        {signal.pickStatus && signal.pickStatus !== 'READY' && !!signal.pickReasons?.length && (
+          <p className="mb-3 text-[11px] leading-relaxed text-brand-accent" title={signal.pickReasons.join(' · ')}>
+            {signal.pickReasons.slice(0, 3).join(' · ')}
+          </p>
+        )}
 
         <div className="mb-3 flex items-baseline gap-2">
           <span className="font-display text-xl font-medium">
@@ -108,6 +137,43 @@ export const SignalCard = forwardRef<HTMLDivElement, SignalCardProps>(function S
         </div>
 
         <Sparkline points={points} className="mb-5" />
+
+        {signal.pickStatus && (signal.pickStatus !== 'OUTSIDE_SCREEN' || evidence.quarterly_source) && (
+          <dl className="mb-4 space-y-1 border-t border-white/5 pt-3 text-[10px] font-mono text-brand-text-dim">
+            <div className="flex justify-between gap-3" title={evidence.price_history_source ?? undefined}>
+              <dt>Quote date</dt>
+              <dd className="text-brand-text">{evidence.last_price_date?.slice(0, 10) ?? 'Unverified'}{evidence.history_bars_1y != null && ` · ${evidence.history_bars_1y} bars`}</dd>
+            </div>
+            <div className="flex justify-between gap-3" title="10-session average volume × closing price">
+              <dt>Est. daily traded value</dt>
+              <dd className="text-brand-text">{tradedValue == null ? 'Unavailable' : `₹${tradedValue.toFixed(2)} cr`}</dd>
+            </div>
+            <div className="flex justify-between gap-3" title={evidence.pledge_source ? `${evidence.pledge_source} · published ${evidence.pledge_published_date?.slice(0, 10) ?? 'unknown'}` : 'Dated exchange disclosure required'}>
+              <dt>Promoter encumbrance</dt>
+              <dd className="text-brand-text">{pledge}</dd>
+            </div>
+            <div className="flex justify-between gap-3 border-t border-white/5 pt-2" title={evidence.quarterly_as_of_date ? `Available ${evidence.quarterly_as_of_date.slice(0, 10)}${evidence.quarterly_date_estimated ? ' (conservative estimated filing date)' : ''}` : 'Dated quarterly report required'}>
+              <dt>Reporting quarter</dt>
+              <dd className="text-brand-text">{evidence.quarter_end?.slice(0, 10) ?? 'Unverified'}{statementBasis && ` · ${statementBasis}`}</dd>
+            </div>
+            <div className="flex justify-between gap-3" title="Reported sales and profit after tax compared with the same quarter last year">
+              <dt>Sales / PAT YoY</dt>
+              <dd className="text-brand-text">{evidence.quarterly_source ? `${percent(evidence.quarterly_sales_yoy)} / ${percent(evidence.earnings_velocity_yoy)}` : 'Unverified'}</dd>
+            </div>
+            <div className="flex justify-between gap-3" title="Change in YoY growth rates from the previous quarter">
+              <dt>Sales / PAT acceleration</dt>
+              <dd className="text-brand-text">{percent(evidence.quarterly_sales_acceleration, ' pp')} / {percent(evidence.quarterly_pat_acceleration, ' pp')}</dd>
+            </div>
+            <div className="flex justify-between gap-3" title="Percentage-point change versus the same quarter last year">
+              <dt>Operating / net margin YoY</dt>
+              <dd className="text-brand-text">{percent(evidence.quarterly_operating_margin_delta, ' pp')} / {percent(evidence.quarterly_net_margin_delta, ' pp')}</dd>
+            </div>
+            <div className="flex justify-between gap-3">
+              <dt>Quarterly growth score</dt>
+              <dd className="text-brand-text">{evidence.quarterly_growth_score == null ? 'Unavailable' : `${evidence.quarterly_growth_score.toFixed(1)}/100`}</dd>
+            </div>
+          </dl>
+        )}
 
         <div className="space-y-4">
           <div>

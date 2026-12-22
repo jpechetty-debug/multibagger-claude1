@@ -58,7 +58,7 @@ def test_save_multibaggers_writes_pit_snapshot(tmp_path, monkeypatch):
         )
         pit = pd.read_sql(
             """
-            SELECT symbol, as_of_date, sales_cagr_5y, avg_roe_5y
+            SELECT symbol, as_of_date, source_as_of_date, sales_cagr_5y, avg_roe_5y
             FROM fundamentals_pit
             ORDER BY symbol
             """,
@@ -69,7 +69,9 @@ def test_save_multibaggers_writes_pit_snapshot(tmp_path, monkeypatch):
 
     assert len(multibaggers) == 2
     assert len(pit) == 2
-    assert all(isinstance(v, str) and len(v) == 10 for v in multibaggers["as_of_date"])
+    assert multibaggers["as_of_date"].isna().all()
+    assert pit["source_as_of_date"].isna().all()
+    assert all(isinstance(v, str) and len(v) == 10 for v in pit["as_of_date"])
     assert list(pit["symbol"]) == ["AAA.NS", "BBB.NS"]
 
 
@@ -232,8 +234,11 @@ def test_write_fundamentals_snapshot_normalizes_dates_and_syncs_pit_store(tmp_pa
     inserted_records = []
 
     class FakePITStore:
-        def insert_record(self, *args):
-            inserted_records.append(args)
+        def __init__(self, db_name):
+            pass
+
+        def insert_records(self, records):
+            inserted_records.extend(records)
 
         def close(self):
             inserted_records.append(("closed",))

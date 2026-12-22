@@ -1,20 +1,6 @@
-import sys
-from unittest.mock import MagicMock
+from itertools import pairwise
 
 import pytest
-
-# Mock out modules that call external APIs
-sys.modules["modules.promoter_intel"] = MagicMock()
-sys.modules["modules.promoter_intel"].calculate_promoter_score.return_value = {
-    "is_disqualified": False,
-    "score_adjustment": 0,
-}
-sys.modules["modules.estimates"] = MagicMock()
-sys.modules["modules.estimates"].get_estimate_data.return_value = {
-    "momentum": {"is_disqualified": False}
-}
-
-sys.path.append("d:/Tradeidesa/Multibagger")
 
 from modules.scoring import calculate_institutional_score  # noqa: E402
 
@@ -86,10 +72,11 @@ def test_cliffs():
     for p, fs, rs in results:
         print(f"{p:6} | {fs:11.3f} | {rs:9.1f}")
 
-    for i in range(1, len(results)):
-        diff = abs(results[i][1] - results[i - 1][1])
-        if diff > 15:
-            print(f"WARNING: Large jump detected at {results[i][0]} passes (diff: {diff:.1f})")
+    assert all(0 <= final <= 100 for _, final, _ in results)
+    for previous, current in pairwise(results):
+        assert current[1] >= previous[1], (
+            f"Score decreased between {previous[0]} and {current[0]} passed criteria"
+        )
 
     # Verify tie-breaker
     print("\nVerifying Deterministic Tie-Breaker...")
@@ -101,14 +88,6 @@ def test_cliffs():
     ]
     print(f"AAA Score: {s1:.5f}")
     print(f"BBB Score: {s2:.5f}")
-    if s1 != s2:
-        print("PASS: Scores are distinct and deterministic.")
-    else:
-        print("FAIL: Scores are still identical.")
-
-
-if __name__ == "__main__":
-    test_cliffs()
-
-if __name__ == "__main__":
-    test_cliffs()
+    assert 0 <= s1 <= 100 and 0 <= s2 <= 100
+    assert s1 == calculate_institutional_score({"Symbol": "AAA", "F_Score": 7, "Sector": "Tech"})["total_score"]
+    assert s2 == calculate_institutional_score({"Symbol": "BBB", "F_Score": 7, "Sector": "Tech"})["total_score"]

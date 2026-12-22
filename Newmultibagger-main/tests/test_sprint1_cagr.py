@@ -7,6 +7,8 @@ Tests the new modules with a live ticker to confirm integration.
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from modules.cagr_engine import calculate_all_cagrs, classify_market_cap, extract_dividend_metrics
@@ -53,42 +55,40 @@ def test_dividend_extraction():
     print("[PASS] Dividend extraction: all 3 cases passed")
 
 
+@pytest.mark.live
 def test_cagr_with_live_ticker():
     """Test CAGR calculation with a real ticker."""
-    try:
-        import yfinance as yf
+    import yfinance as yf
 
-        ticker = yf.Ticker("RELIANCE.NS")
-        result = calculate_all_cagrs(ticker)
+    ticker = yf.Ticker("RELIANCE.NS")
+    result = calculate_all_cagrs(ticker)
 
-        print("\n  RELIANCE.NS CAGR Results:")
-        print(f"    Revenue CAGR 3Y: {result['Revenue_CAGR_3Y']}")
-        print(f"    Revenue CAGR 5Y: {result['Revenue_CAGR_5Y']}")
-        print(f"    PAT CAGR 3Y:     {result['PAT_CAGR_3Y']}")
-        print(f"    PAT CAGR 5Y:     {result['PAT_CAGR_5Y']}")
-        print(f"    EPS CAGR 3Y:     {result['EPS_CAGR_3Y']}")
-        print(f"    EPS CAGR 5Y:     {result['EPS_CAGR_5Y']}")
-        print(f"    Consistency:     {result['CAGR_Consistency']}")
+    print("\n  RELIANCE.NS CAGR Results:")
+    print(f"    Revenue CAGR 3Y: {result['Revenue_CAGR_3Y']}")
+    print(f"    Revenue CAGR 5Y: {result['Revenue_CAGR_5Y']}")
+    print(f"    PAT CAGR 3Y:     {result['PAT_CAGR_3Y']}")
+    print(f"    PAT CAGR 5Y:     {result['PAT_CAGR_5Y']}")
+    print(f"    EPS CAGR 3Y:     {result['EPS_CAGR_3Y']}")
+    print(f"    EPS CAGR 5Y:     {result['EPS_CAGR_5Y']}")
+    print(f"    Consistency:     {result['CAGR_Consistency']}")
 
-        # At least Revenue CAGR should compute for Reliance
-        assert result["Revenue_CAGR_3Y"] is not None or result["Revenue_CAGR_5Y"] is not None, (
-            "At least one Revenue CAGR should be non-None for RELIANCE"
-        )
+    # At least Revenue CAGR should compute for Reliance
+    assert result["Revenue_CAGR_3Y"] is not None or result["Revenue_CAGR_5Y"] is not None, (
+        "At least one Revenue CAGR should be non-None for RELIANCE"
+    )
 
-        # Dividend
-        info = ticker.info
-        div = extract_dividend_metrics(info)
-        print(f"\n  Dividend Yield: {div['Dividend_Yield']}%")
-        print(f"  Dividend Payout: {div['Dividend_Payout']}%")
+    # Dividend
+    info = ticker.info
+    div = extract_dividend_metrics(info)
+    print(f"\n  Dividend Yield: {div['Dividend_Yield']}%")
+    print(f"  Dividend Payout: {div['Dividend_Payout']}%")
 
-        # Cap category
-        mcap = to_inr_cr(info.get("marketCap"), info.get("currency")) or 0
-        cap = classify_market_cap(mcap)
-        print(f"  Market Cap: {mcap:.0f} Cr -> {cap}")
+    # Cap category
+    mcap = to_inr_cr(info.get("marketCap"), info.get("currency")) or 0
+    cap = classify_market_cap(mcap)
+    print(f"  Market Cap: {mcap:.0f} Cr -> {cap}")
 
-        print("[PASS] Live CAGR test: RELIANCE.NS passed")
-    except Exception as e:
-        print(f"[SKIP] Live test skipped (network/yfinance issue): {e}")
+    print("[PASS] Live CAGR test: RELIANCE.NS passed")
 
 
 def test_model_fields():

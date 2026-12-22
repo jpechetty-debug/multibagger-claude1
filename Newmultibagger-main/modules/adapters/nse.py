@@ -232,7 +232,7 @@ class NSEPythonProvider(DataProvider):
             "roe": fundamentals.get("roe"),
             "sales_growth": fundamentals.get("salesGrowth"),
             "cfo_pat": fundamentals.get("cfoPatRatio"),
-            "pledge_percent": pledged.get("pledgePercent", 0),
+            "pledge_percent": pledged.get("pledgePercent") if isinstance(pledged, dict) else None,
             "promoter_holding": shareholding.get("promoter", 0),
             "fii_dii": shareholding.get("institutional", {}),
             "bulk_deals": bulk,

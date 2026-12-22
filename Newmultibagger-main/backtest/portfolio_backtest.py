@@ -1,174 +1,236 @@
-"""
-Portfolio-Level Backtest
-=========================
-Time-machine backtest: for each quarter, run the screener with PIT data,
-take top-N picks, and measure actual forward returns.
-
-This is the critical validation piece — it answers: "If I had run this
-screener 1/2/3 years ago, would the top-20 picks have actually been
-multibaggers?"
-"""
+"""Quarter-end, point-in-time evaluation of equal-weight scored portfolios."""
 
 from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass, field
-from typing import Any
+import sqlite3
+from contextlib import closing
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta
+from pathlib import Path
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
 
+from backtest.pit_history import prepare_pit_history
+from backtest.survivorship_adjusted_loader import SurvivorshipAdjustedLoader
 from core.observability.logger import get_logger
+from db.date_utils import strict_normalize_date
+from modules.data_layer.price_history import BENCHMARK_SYMBOL, load_closes
+from modules.symbol_utils import canonical_symbol, db_symbol
+from modules.target_engineering import ENTRY_TOLERANCE_DAYS, EXIT_TOLERANCE_DAYS
 
 _log = get_logger("backtest.portfolio_backtest")
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_REPORT = PROJECT_ROOT / "runtime" / "models" / "portfolio_backtest.json"
+HISTORY_TABLES = ("fundamentals_pit", "fundamentals_pit_reconciled")
 
 
 @dataclass
 class QuarterResult:
     quarter: str
-    n_picks: int
-    avg_return: float | None
-    median_return: float | None
-    hit_rate: float | None  # % of picks with return > 0
-    multibagger_rate: float | None  # % of picks with return > 30%
-    max_return: float | None
-    min_return: float | None
-    benchmark_return: float | None  # Nifty 50 return over same period
+    decision_date: str
+    status: str = "SKIPPED"
+    reason: str = ""
+    n_eligible: int = 0
+    n_selected: int = 0
+    n_priced: int = 0
+    n_benchmark_matched: int = 0
+    n_picks: int = 0  # compatibility: previously the number of priced picks
+    selected_symbols: list[str] = field(default_factory=list)
+    selected_observations: dict[str, dict] = field(default_factory=dict)
+    priced_returns: dict[str, float] = field(default_factory=dict)
+    missing_entry_symbols: list[str] = field(default_factory=list)
+    missing_exit_symbols: list[str] = field(default_factory=list)
+    entry_date: str | None = None
+    exit_date: str | None = None
+    avg_return: float | None = None  # return of priced picks, even if incomplete
+    median_return: float | None = None
+    hit_rate: float | None = None
+    multibagger_rate: float | None = None
+    max_return: float | None = None
+    min_return: float | None = None
+    portfolio_return: float | None = None  # only when every selected pick is priced
+    benchmark_return: float | None = None
+    benchmark_status: str = "NOT_EVALUATED"
+    excess_return: float | None = None
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "quarter": self.quarter,
-            "n_picks": self.n_picks,
-            "avg_return": self.avg_return,
-            "median_return": self.median_return,
-            "hit_rate": self.hit_rate,
-            "multibagger_rate": self.multibagger_rate,
-            "max_return": self.max_return,
-            "min_return": self.min_return,
-            "benchmark_return": self.benchmark_return,
-        }
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
 @dataclass
 class BacktestReport:
-    status: str  # "OK" | "SKIPPED"
+    status: str = "SKIPPED"
     reason: str = ""
-    total_quarters: int = 0
+    as_of_date: str = ""
+    top_n: int = 20
+    forward_months: int = 6
+    multibagger_threshold: float = 0.30
+    min_quarters: int = 4
+    benchmark_symbol: str = BENCHMARK_SYMBOL
+    history_source: str = ""
+    price_source: str = ""
+    history_rows: int = 0
+    eligible_history_rows: int = 0
+    validated_history_rows: int = 0
+    reconciled_candidate_rows: int = 0
+    legacy_history_rows: int = 0
+    universe_policy: str = "NSE historical listing metadata where available. BSE listing dates are unverified."
+    return_basis: str = "Gross equal-weight adjusted-close returns with transaction costs excluded; benchmark uses identical sessions"
+    latest_price_date: str | None = None
+    total_quarters: int = 0  # complete portfolios with measured returns
+    benchmark_matched_quarters: int = 0
+    benchmark_status: str = "NOT_EVALUATED"
     avg_hit_rate: float | None = None
     avg_multibagger_rate: float | None = None
     avg_return: float | None = None
-    avg_excess_return: float | None = None  # vs benchmark
+    avg_excess_return: float | None = None
     quarters: list[QuarterResult] = field(default_factory=list)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "status": self.status,
-            "reason": self.reason,
-            "total_quarters": self.total_quarters,
-            "avg_hit_rate": self.avg_hit_rate,
-            "avg_multibagger_rate": self.avg_multibagger_rate,
-            "avg_return": self.avg_return,
-            "avg_excess_return": self.avg_excess_return,
-            "quarters": [q.to_dict() for q in self.quarters],
-        }
+    def to_dict(self) -> dict:
+        return asdict(self)
 
 
-def _load_pit_data() -> pd.DataFrame:
-    """Load all PIT data with features for backtesting."""
-    try:
-        from modules.data_layer.db_utils import get_db_connection
+def _load_pit_data(path: Path, table: str) -> pd.DataFrame:
+    if table not in HISTORY_TABLES:
+        raise ValueError(f"Unsupported history table: {table}")
+    with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
+        return pd.read_sql(
+            f"SELECT * FROM {table} ORDER BY as_of_date, symbol", conn
+        )
 
-        with get_db_connection("stocks.db") as conn:
-            df = pd.read_sql(
-                """
-                SELECT symbol, as_of_date,
-                       price AS pit_price,
-                       score, sales_cagr_5y, avg_roe_5y, pe_ratio,
-                       debt_equity, cfo_pat_ratio, market_cap_cr,
-                       ret_1m, ret_3m, ret_6m,
-                       vol_breakout, dist_from_52w_high, roce,
-                       sector
-                FROM fundamentals_pit
-                WHERE score IS NOT NULL
-                ORDER BY as_of_date
-                """,
-                conn,
-            )
-        df["as_of_date"] = pd.to_datetime(df["as_of_date"], errors="coerce")
-        return df.dropna(subset=["as_of_date"])
-    except Exception as exc:
-        _log.error("Failed to load PIT data", error=str(exc))
+
+def _ticker(value) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    symbol = value.strip().upper()
+    if symbol in {"NIFTY50", "NIFTY 50", "^NSEI"}:
+        return BENCHMARK_SYMBOL
+    if symbol.startswith("^"):
+        return symbol
+    return canonical_symbol(symbol)
+
+
+def _price_matrix(closes: pd.DataFrame, cutoff: pd.Timestamp) -> pd.DataFrame:
+    if closes.empty:
         return pd.DataFrame()
+    prices = closes.copy()
+    prices["date"] = pd.to_datetime(prices["date"], errors="coerce").dt.normalize()
+    prices["symbol"] = prices["symbol"].map(_ticker)
+    prices["close"] = pd.to_numeric(prices["close"], errors="coerce")
+    prices = prices[
+        prices["date"].notna() & (prices["date"] <= cutoff) & prices["symbol"].ne("")
+        & np.isfinite(prices["close"]) & (prices["close"] > 0)
+    ]
+    # Aliases with conflicting closes are ambiguous and cannot supply a fill.
+    grouped = prices.groupby(["date", "symbol"])["close"]
+    values = grouped.first().where(grouped.nunique().eq(1))
+    return values.unstack("symbol").dropna(how="all").sort_index()
 
 
-def _get_forward_price(symbol: str, as_of_date: pd.Timestamp, months: int = 6) -> float | None:
-    """Get the price of a symbol approximately `months` after `as_of_date`."""
-    try:
-        from modules.data_layer.db_utils import get_db_connection
-
-        target_date = as_of_date + pd.DateOffset(months=months)
-        clean_sym = symbol.replace(".NS", "").replace(".BO", "")
-
-        with get_db_connection("pit_store.db") as conn:
-            cursor = conn.cursor()
-            cursor.execute(
-                """
-                SELECT value, as_of_date FROM pit_data
-                WHERE symbol = ? AND metric_name = 'price'
-                AND as_of_date >= ? AND value IS NOT NULL
-                ORDER BY as_of_date ASC LIMIT 1
-                """,
-                (clean_sym, target_date.strftime("%Y-%m-%d")),
-            )
-            row = cursor.fetchone()
-            if row and row[0] is not None:
-                found_date = pd.to_datetime(row[1])
-                if (found_date - target_date).days <= 45:
-                    return float(row[0])
-    except Exception:
-        pass
-    return None
+def _first_session(sessions: pd.DatetimeIndex, target: pd.Timestamp, tolerance: int):
+    index = sessions.searchsorted(target)
+    if index >= len(sessions):
+        return None
+    session = sessions[index]
+    return session if session <= target + pd.Timedelta(days=tolerance) else None
 
 
-def _get_benchmark_return(as_of_date: pd.Timestamp, months: int = 6) -> float | None:
-    """Get Nifty 50 return over the forward period."""
-    try:
-        from modules.data_layer.db_utils import get_db_connection
+def _evaluate_quarter(
+    quarter, observations, prices, cutoff, loader, *, top_n, months, threshold, benchmark,
+) -> QuarterResult:
+    decision = quarter.end_time.normalize()
+    result = QuarterResult(str(quarter), decision.date().isoformat())
+    if decision > cutoff:
+        result.reason = "Quarter-end decision has not been reached"
+        return result
 
-        target_date = as_of_date + pd.DateOffset(months=months)
+    # Only the most recent eligible observation for each symbol in the
+    # quarter may participate. Ties in score have a deterministic ticker order.
+    latest = observations.sort_values(["as_of_date", "snapshot_date"], kind="stable")
+    latest = latest.drop_duplicates("symbol", keep="last")
+    latest = latest[np.isfinite(latest["score"])]
+    nse_symbols = latest.loc[latest["symbol"].str.endswith(".NS"), "symbol"]
+    if not nse_symbols.empty:
+        eligible_nse = set(loader.get_universe(
+            result.decision_date, candidates=[db_symbol(s) for s in nse_symbols],
+        ))
+        latest = latest[
+            ~latest["symbol"].str.endswith(".NS") | latest["symbol"].map(db_symbol).isin(eligible_nse)
+        ]
+    result.n_eligible = len(latest)
+    if result.n_eligible < top_n:
+        result.reason = f"Only {result.n_eligible} eligible unique stocks, need {top_n}"
+        return result
+    chosen = latest.sort_values(["score", "symbol"], ascending=[False, True]).head(top_n)
+    result.selected_symbols = chosen["symbol"].tolist()
+    result.selected_observations = {
+        row.symbol: {"available_date": row.as_of_date.date().isoformat(), "score": float(row.score)}
+        for row in chosen.itertuples()
+    }
+    result.n_selected = len(result.selected_symbols)
 
-        with get_db_connection("pit_store.db") as conn:
-            cursor = conn.cursor()
-            # Get price at as_of_date
-            cursor.execute(
-                """
-                SELECT value FROM pit_data
-                WHERE symbol = 'NIFTY50' AND metric_name = 'price'
-                AND as_of_date <= ? AND value IS NOT NULL
-                ORDER BY as_of_date DESC LIMIT 1
-                """,
-                (as_of_date.strftime("%Y-%m-%d"),),
-            )
-            start_row = cursor.fetchone()
+    if prices.empty:
+        result.reason = "No adjusted price history available"
+        return result
+    # A signal observed at any time during the decision day can only trade
+    # from the following session. All stocks and the benchmark use the same
+    # entry and exit sessions, with no look-ahead substitution for missing bars.
+    entry = _first_session(prices.index, decision + pd.Timedelta(days=1), ENTRY_TOLERANCE_DAYS)
+    if entry is None:
+        result.reason = "No market session within entry tolerance"
+        return result
+    result.entry_date = entry.date().isoformat()
+    target = entry + pd.DateOffset(months=months)
+    if target > cutoff:
+        result.reason = "Holding period has not elapsed"
+        return result
+    exit_date = _first_session(prices.index, target, EXIT_TOLERANCE_DAYS)
+    if exit_date is None:
+        result.reason = "No market session within exit tolerance"
+        return result
+    result.exit_date = exit_date.date().isoformat()
 
-            # Get price at target_date
-            cursor.execute(
-                """
-                SELECT value FROM pit_data
-                WHERE symbol = 'NIFTY50' AND metric_name = 'price'
-                AND as_of_date >= ? AND value IS NOT NULL
-                ORDER BY as_of_date ASC LIMIT 1
-                """,
-                (target_date.strftime("%Y-%m-%d"),),
-            )
-            end_row = cursor.fetchone()
+    entry_prices = prices.loc[entry].reindex(result.selected_symbols)
+    exit_prices = prices.loc[exit_date].reindex(result.selected_symbols)
+    result.missing_entry_symbols = entry_prices[entry_prices.isna()].index.tolist()
+    result.missing_exit_symbols = exit_prices[exit_prices.isna()].index.tolist()
+    returns = (exit_prices / entry_prices - 1).dropna()
+    returns = returns[np.isfinite(returns)]
+    result.priced_returns = {symbol: float(value) for symbol, value in returns.items()}
+    result.n_picks = result.n_priced = len(returns)
+    if result.n_priced:
+        result.avg_return = float(returns.mean())
+        result.median_return = float(returns.median())
+        result.hit_rate = float((returns > 0).mean() * 100)
+        result.multibagger_rate = float((returns > threshold).mean() * 100)
+        result.max_return = float(returns.max())
+        result.min_return = float(returns.min())
 
-            if start_row and end_row and float(start_row[0]) > 0:
-                return (float(end_row[0]) - float(start_row[0])) / float(start_row[0])
-    except Exception:
-        pass
-    return None
+    result.benchmark_status = "NO_DATA"
+    if benchmark in prices.columns:
+        benchmark_entry, benchmark_exit = prices.loc[[entry, exit_date], benchmark]
+        if pd.notna(benchmark_entry) and pd.notna(benchmark_exit):
+            result.benchmark_return = float(benchmark_exit / benchmark_entry - 1)
+            result.n_benchmark_matched = result.n_priced
+            result.benchmark_status = "OK"
+
+    if result.n_priced < result.n_selected:
+        result.status = "PARTIAL" if result.n_priced else "SKIPPED"
+        result.reason = f"Only {result.n_priced}/{result.n_selected} picks have both session prices"
+        return result
+
+    result.portfolio_return = result.avg_return
+    result.status = "OK"
+    if result.benchmark_return is None:
+        result.reason = "Benchmark missing on entry or exit session"
+    else:
+        result.excess_return = result.portfolio_return - result.benchmark_return
+    return result
 
 
 def run_portfolio_backtest(
@@ -176,176 +238,144 @@ def run_portfolio_backtest(
     forward_months: int = 6,
     multibagger_threshold: float = 0.30,
     min_quarters: int = 4,
+    *,
+    as_of_date: str | None = None,
+    benchmark_symbol: str = BENCHMARK_SYMBOL,
+    history_db: str | Path = PROJECT_ROOT / "runtime" / "stocks.db",
+    history_table: str = "fundamentals_pit",
+    price_db: str | Path = PROJECT_ROOT / "runtime" / "pit_store.db",
+    listing_data_dir: str | Path = PROJECT_ROOT / "data",
+    report_path: str | Path = DEFAULT_REPORT,
 ) -> BacktestReport:
-    """Run the time-machine portfolio backtest.
+    """Measure fixed quarter-end cohorts using daily adjusted close history.
 
-    For each quarter in the PIT data:
-    1. Rank stocks by score as-of that quarter
-    2. Take top-N picks
-    3. Measure their actual forward returns
-    4. Compute hit rate, multibagger rate, and benchmark comparison
-
-    Args:
-        top_n: Number of top picks per quarter.
-        forward_months: Forward return horizon.
-        multibagger_threshold: Return threshold for "multibagger" label.
-        min_quarters: Minimum quarters with picks required.
-
-    Returns:
-        BacktestReport with per-quarter and aggregate results.
+    The report averages full equal-weight cohorts. Returns on priced subsets
+    remain visible as diagnostics but cannot qualify as portfolio returns.
     """
-    _log.info(
-        "Starting portfolio backtest",
-        top_n=top_n,
-        forward_months=forward_months,
-    )
-
-    pit_df = _load_pit_data()
-    if pit_df.empty:
-        return BacktestReport(status="SKIPPED", reason="No PIT data available")
-
-    # Group by quarter
-    pit_df["quarter"] = pit_df["as_of_date"].dt.to_period("Q")
-    quarters = sorted(pit_df["quarter"].unique())
-
-    if len(quarters) < min_quarters:
-        return BacktestReport(
-            status="SKIPPED",
-            reason=f"Only {len(quarters)} quarters available, need {min_quarters}",
-        )
-
-    quarter_results: list[QuarterResult] = []
-
-    for quarter in quarters:
-        q_data = pit_df[pit_df["quarter"] == quarter]
-
-        if len(q_data) < top_n:
-            continue
-
-        # Rank by score (descending) and take top-N
-        q_sorted = q_data.nlargest(top_n, "score")
-        quarter_start = quarter.start_time
-
-        # Compute forward returns for each pick
-        returns: list[float] = []
-        for _, row in q_sorted.iterrows():
-            sym = row["symbol"]
-            pit_price = row.get("pit_price")
-            if pit_price is None or pit_price <= 0:
-                continue
-
-            fwd_price = _get_forward_price(sym, quarter_start, forward_months)
-            if fwd_price is not None and fwd_price > 0:
-                ret = (fwd_price - pit_price) / pit_price
-                if np.isfinite(ret):
-                    returns.append(ret)
-
-        if not returns:
-            continue
-
-        returns_arr = np.array(returns)
-        benchmark_ret = _get_benchmark_return(quarter_start, forward_months)
-
-        qr = QuarterResult(
-            quarter=str(quarter),
-            n_picks=len(returns),
-            avg_return=float(np.mean(returns_arr)),
-            median_return=float(np.median(returns_arr)),
-            hit_rate=float(np.mean(returns_arr > 0) * 100),
-            multibagger_rate=float(np.mean(returns_arr > multibagger_threshold) * 100),
-            max_return=float(np.max(returns_arr)),
-            min_return=float(np.min(returns_arr)),
-            benchmark_return=benchmark_ret,
-        )
-        quarter_results.append(qr)
-
-        _log.info(
-            "Quarter backtest complete",
-            quarter=str(quarter),
-            picks=len(returns),
-            avg_return=round(qr.avg_return or 0, 3),
-            hit_rate=round(qr.hit_rate or 0, 1),
-            multibagger_rate=round(qr.multibagger_rate or 0, 1),
-        )
-
-    if not quarter_results:
-        return BacktestReport(
-            status="SKIPPED",
-            reason="No quarters had sufficient data for forward returns",
-        )
-
-    # Aggregate stats
-    hit_rates = [q.hit_rate for q in quarter_results if q.hit_rate is not None]
-    mb_rates = [q.multibagger_rate for q in quarter_results if q.multibagger_rate is not None]
-    avg_returns = [q.avg_return for q in quarter_results if q.avg_return is not None]
-    excess_returns = [
-        (q.avg_return or 0) - (q.benchmark_return or 0)
-        for q in quarter_results
-        if q.avg_return is not None
-    ]
-
+    if min(top_n, forward_months, min_quarters) < 1 or not np.isfinite(multibagger_threshold):
+        raise ValueError("Positive top_n, forward_months and min_quarters and a finite threshold are required")
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    default_cutoff = today - timedelta(days=1)
+    cutoff = pd.Timestamp(strict_normalize_date(as_of_date if as_of_date is not None else default_cutoff))
+    if cutoff.date() > today:
+        raise ValueError("The evaluation date cannot be in the future")
+    benchmark = _ticker(benchmark_symbol)
+    if not benchmark:
+        raise ValueError("A benchmark symbol is required")
+    history_path = Path(history_db).resolve()
+    price_path = Path(price_db).resolve()
+    report_path = Path(report_path).resolve()
+    if report_path in {history_path, price_path}:
+        raise ValueError("Report path must differ from both database paths")
     report = BacktestReport(
-        status="OK",
-        total_quarters=len(quarter_results),
-        avg_hit_rate=float(np.mean(hit_rates)) if hit_rates else None,
-        avg_multibagger_rate=float(np.mean(mb_rates)) if mb_rates else None,
-        avg_return=float(np.mean(avg_returns)) if avg_returns else None,
-        avg_excess_return=float(np.mean(excess_returns)) if excess_returns else None,
-        quarters=quarter_results,
+        as_of_date=cutoff.date().isoformat(), top_n=top_n, forward_months=forward_months,
+        multibagger_threshold=multibagger_threshold, min_quarters=min_quarters,
+        benchmark_symbol=benchmark, history_source=f"{history_path}:{history_table}", price_source=str(price_path),
     )
+    try:
+        raw = _load_pit_data(history_path, history_table)
+    except (sqlite3.Error, pd.errors.DatabaseError) as exc:
+        report.reason = f"Unable to read PIT history: {exc}"
+        _save_report(report, report_path)
+        return report
+    report.history_rows = len(raw)
+    history = prepare_pit_history(raw)
+    if not history.empty:
+        history["symbol"] = history["symbol"].map(_ticker)
+        history["score"] = pd.to_numeric(history["score"], errors="coerce")
+        history = history[
+            (history["as_of_date"] <= cutoff) & history["symbol"].ne("")
+            & ~history["symbol"].str.startswith("^")
+        ]
+    report.eligible_history_rows = len(history)
+    if not history.empty:
+        report.validated_history_rows = int(
+            history.get("batch_id", pd.Series(None, index=history.index, dtype=object)).notna().sum()
+        )
+        unvalidated = len(history) - report.validated_history_rows
+        if history_table == "fundamentals_pit_reconciled":
+            report.reconciled_candidate_rows = unvalidated
+        else:
+            report.legacy_history_rows = unvalidated
+    try:
+        prices = _price_matrix(load_closes(str(price_path)), cutoff)
+    except (sqlite3.Error, pd.errors.DatabaseError) as exc:
+        _log.warning("Unable to read adjusted price history", error=str(exc))
+        prices = pd.DataFrame()
+    if not prices.empty:
+        report.latest_price_date = prices.index.max().date().isoformat()
 
-    _log.info(
-        "Portfolio backtest complete",
-        quarters=report.total_quarters,
-        avg_hit_rate=round(report.avg_hit_rate or 0, 1),
-        avg_multibagger_rate=round(report.avg_multibagger_rate or 0, 1),
-        avg_return=round(report.avg_return or 0, 3),
-        avg_excess_return=round(report.avg_excess_return or 0, 3),
-    )
+    loader = SurvivorshipAdjustedLoader(str(listing_data_dir))
+    if not history.empty:
+        for quarter, observations in history.groupby(history["as_of_date"].dt.to_period("Q"), sort=True):
+            report.quarters.append(_evaluate_quarter(
+                quarter, observations, prices, cutoff, loader,
+                top_n=top_n, months=forward_months, threshold=multibagger_threshold, benchmark=benchmark,
+            ))
 
-    # Persist report
-    _save_report(report)
+    complete = [q for q in report.quarters if q.portfolio_return is not None]
+    matched = [q for q in complete if q.excess_return is not None]
+    report.total_quarters = len(complete)
+    report.benchmark_matched_quarters = len(matched)
+    if complete:
+        report.benchmark_status = (
+            "OK" if len(matched) == len(complete) else "PARTIAL" if matched else "NO_DATA"
+        )
+    if len(complete) >= min_quarters:
+        report.status = "OK" if report.benchmark_status == "OK" else "PARTIAL"
+        report.avg_hit_rate = float(np.mean([q.hit_rate for q in complete]))
+        report.avg_multibagger_rate = float(np.mean([q.multibagger_rate for q in complete]))
+        report.avg_return = float(np.mean([q.portfolio_return for q in complete]))
+        if matched:
+            report.avg_excess_return = float(np.mean([q.excess_return for q in matched]))
+        if len(matched) < len(complete):
+            report.reason = f"Benchmark matched {len(matched)}/{len(complete)} complete portfolios"
+    elif history.empty:
+        report.reason = "No eligible PIT history available"
+    else:
+        report.reason = f"Only {len(complete)} complete priced quarters, need {min_quarters}"
+    _save_report(report, report_path)
+    _log.info("Portfolio backtest finished", status=report.status, reason=report.reason,
+              complete_quarters=report.total_quarters, benchmark_matched=report.benchmark_matched_quarters)
     return report
 
 
-def _save_report(report: BacktestReport) -> None:
-    """Save backtest report to runtime directory."""
-    path = os.path.join("runtime", "models", "portfolio_backtest.json")
+def _save_report(report: BacktestReport, path: Path = DEFAULT_REPORT) -> None:
+    """Publish a complete report, including skipped runs, atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump(report.to_dict(), fh, indent=2, default=str)
-        _log.info("Backtest report saved", path=path)
-    except Exception as exc:
-        _log.warning("Could not save backtest report", error=str(exc))
+        temporary.write_text(json.dumps(report.to_dict(), indent=2, allow_nan=False), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def load_report() -> dict | None:
-    """Load persisted backtest report."""
-    path = os.path.join("runtime", "models", "portfolio_backtest.json")
-    if not os.path.exists(path):
-        return None
-    with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
+    """Load the report at the canonical runtime path."""
+    return json.loads(DEFAULT_REPORT.read_text(encoding="utf-8")) if DEFAULT_REPORT.is_file() else None
 
-
-# ---------------------------------------------------------------------------
-# CLI entry-point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Run portfolio backtest")
-    parser.add_argument("--top-n", type=int, default=20, help="Top N picks per quarter")
-    parser.add_argument("--months", type=int, default=6, help="Forward return horizon")
-    parser.add_argument("--threshold", type=float, default=0.30, help="Multibagger threshold")
+    parser = argparse.ArgumentParser(description="Run the quarter-end portfolio backtest")
+    parser.add_argument("--top-n", type=int, default=20)
+    parser.add_argument("--months", type=int, default=6)
+    parser.add_argument("--threshold", type=float, default=0.30)
+    parser.add_argument("--min-quarters", type=int, default=4)
+    parser.add_argument("--as-of", help="Last completed evaluation date (YYYY-MM-DD)")
+    parser.add_argument("--benchmark", default=BENCHMARK_SYMBOL)
+    parser.add_argument("--history-db", type=Path, default=PROJECT_ROOT / "runtime" / "stocks.db")
+    parser.add_argument("--history-table", choices=HISTORY_TABLES, default="fundamentals_pit")
+    parser.add_argument("--price-db", type=Path, default=PROJECT_ROOT / "runtime" / "pit_store.db")
+    parser.add_argument("--report-path", type=Path, default=DEFAULT_REPORT)
     args = parser.parse_args()
 
     result = run_portfolio_backtest(
-        top_n=args.top_n,
-        forward_months=args.months,
-        multibagger_threshold=args.threshold,
+        top_n=args.top_n, forward_months=args.months, multibagger_threshold=args.threshold,
+        min_quarters=args.min_quarters, as_of_date=args.as_of, benchmark_symbol=args.benchmark,
+        history_db=args.history_db, history_table=args.history_table,
+        price_db=args.price_db, report_path=args.report_path,
     )
-
-    print(json.dumps(result.to_dict(), indent=2, default=str))
+    print(json.dumps(result.to_dict(), indent=2, allow_nan=False))

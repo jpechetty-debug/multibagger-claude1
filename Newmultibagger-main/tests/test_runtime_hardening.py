@@ -25,6 +25,20 @@ def test_db_core_reuses_canonical_sqlalchemy_engine():
     assert db_core_engine is engine
 
 
+def test_relative_sqlite_urls_resolve_to_the_application_runtime(monkeypatch, tmp_path):
+    from sqlalchemy.engine import make_url
+
+    from db.engine import DEFAULT_SQLITE_PATH, PROJECT_ROOT, _normalize_database_url
+    from db import db_core, repository
+
+    monkeypatch.chdir(tmp_path)
+    for url in ("sqlite:///stocks.db", "sqlite:///runtime/stocks.db"):
+        normalized = make_url(_normalize_database_url(url))
+        assert Path(normalized.database) == DEFAULT_SQLITE_PATH
+    assert Path(make_url(_normalize_database_url("sqlite:///other/custom.db")).database) == PROJECT_ROOT / "other/custom.db"
+    assert Path(db_core.DB_PATH) == Path(repository.DB_NAME)
+
+
 def test_runtime_settings_loads_worker_flags(monkeypatch):
     monkeypatch.setenv("EMBED_PRICE_UPDATER_IN_WEB", "true")
     monkeypatch.setenv("EMBED_WEEKLY_AUDIT_IN_WEB", "yes")

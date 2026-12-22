@@ -68,3 +68,10 @@ def normalize_symbol(symbol: str) -> str:
     """Legacy alias — delegates to canonical_symbol()."""
     return canonical_symbol(symbol)
 
+
+def active_scan_symbols() -> list[str]:
+    """Return the current scanner universe, in its configured order."""
+    from ticker_list import STOCK_LIST
+
+    return list(dict.fromkeys(canonical_symbol(s) for s in STOCK_LIST if isinstance(s, str) and s.strip()))
+

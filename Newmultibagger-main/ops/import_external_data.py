@@ -52,15 +52,22 @@ def checkpointed_source(path):
     if wal.exists() and wal.stat().st_size:
         raise ValueError(f"Source has uncheckpointed WAL; supply a consistent snapshot: {path}")
     before = path.stat()
+    with path.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
     conn = sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
     try:
-        yield conn, {"path": str(path), "bytes": before.st_size, "mtime_ns": before.st_mtime_ns}
+        yield conn, {"path": str(path), "bytes": before.st_size, "mtime_ns": before.st_mtime_ns, "sha256": digest}
         after = path.stat()
         if ((after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns)
                 or (wal.exists() and wal.stat().st_size)):
             raise ValueError(f"Source changed during extraction; discard and rerun: {path}")
+        # SQLite can overwrite pages without changing file size or a visible
+        # modification timestamp on filesystems with coarse timestamp precision.
+        with path.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != digest:
+                raise ValueError(f"Source changed during extraction; discard and rerun: {path}")
     finally:
         conn.close()
 

@@ -25,9 +25,7 @@ try:
     from monitoring.metrics import (
         LLM_THESIS_FALLBACK,
         celery_task_timer,
-        record_scan_result,
         set_regime,
-        timed_scan,
     )
 except ImportError:
     # Graceful degradation if prometheus_client not installed
@@ -39,20 +37,8 @@ except ImportError:
 
         return decorator
 
-    def record_scan_result(outcome: str, score: float | None = None, dq: float | None = None):
-        pass
-
     def set_regime(regime: str):
         pass
-
-    def timed_scan():
-        from contextlib import contextmanager
-
-        @contextmanager
-        def _noop():
-            yield
-
-        return _noop()
 
     class _Noop:
         def inc(self):
@@ -66,118 +52,103 @@ except ImportError:
 # ════════════════════════════════════════════════════════════════════════════
 
 
-@app.task(bind=True, name="worker.tasks.scan_single_stock", max_retries=3, rate_limit="20/m")
+@app.task(bind=True, name="worker.tasks.scan_single_stock", max_retries=3, rate_limit="20/m", time_limit=240)
 @celery_task_timer("scan_single_stock")
-def scan_single_stock(self, symbol: str, regime: str = "SIDEWAYS"):
-    """
-    Scan a single stock through the full scoring pipeline.
-    Atomic unit of work for distributed screening.
-    """
+def scan_single_stock(self, symbol: str, regime: str = "SIDEWAYS", version: str | None = None,
+                      job_id: str | None = None):
+    """Distributed unit of work; report exhausted stock errors to the chord."""
+    import asyncio
+
+    from modules.data_layer.data_service import DataManager
+    from modules.pit_auditor import PITViolationError
+    from worker import jobs
+    from worker.scanning import record_outcome, scan_stock, scoring_version
+
+    if job_id:
+        job = jobs.get_job(job_id)
+        if not job or job["status"] != "running":
+            return {"symbol": symbol, "error": "Scan canceled or expired"}
+
+    async def _run():
+        async with DataManager(max_concurrency=2) as manager:
+            return await scan_stock(symbol, regime, version or scoring_version(), manager)
+
     try:
-        cached = cache.get_stock_score(symbol)
-        if cached:
-            record_scan_result("cached")
-            return {"symbol": symbol, "cached": True, **cached}
-
-        # Use sync wrapper to avoid asyncio.run() loop-per-task anti-pattern
-        from modules.data_layer.data_service import get_data_manager
-        from modules.scoring import calculate_institutional_score
-        from scripts.internal.screener import get_stock_data_sync
-
-        stock_data = get_stock_data_sync(symbol, dm=get_data_manager(), include_quarterly=False)
-
-        if not stock_data or stock_data.get("_fetch_error"):
-            record_scan_result("skipped")
-            return {
-                "symbol": symbol,
-                "error": stock_data.get("_fetch_error", "No data available")
-                if stock_data
-                else "No data available",
-                "score": 0,
-            }
-
-        score_payload = calculate_institutional_score(stock_data, market_regime=regime)
-        score = float(score_payload.get("total_score", 0.0) or 0.0)
-        stock_data["Score"] = score
-        stock_data["Data_Confidence"] = score_payload.get("data_confidence", 0.0)
-
-        result = {
-            **stock_data,
-            "symbol": stock_data.get("Symbol", symbol),
-            "score": score,
-            "price": stock_data.get("Price"),
-            "sector": stock_data.get("Sector"),
-            "pe_ratio": stock_data.get("PE_Ratio"),
-            "roe": stock_data.get("ROE%"),
-            "data_quality": stock_data.get("Data_Quality", stock_data.get("Data_Confidence", 0)),
-            "scanned_at": datetime.now().isoformat(),
-            "regime": regime,
-        }
-
-        cache.cache_stock_score(symbol, result)
-        record_scan_result(
-            "success",
-            score=result["score"],
-            dq=result.get("data_quality"),
-        )
-        return result
-
+        result = asyncio.run(_run())
+    except (ValueError, PITViolationError) as exc:
+        result = {"symbol": symbol, "error": str(exc) or type(exc).__name__}
     except Exception as exc:
-        record_scan_result("error")
-        logger.error("scan_single_stock.failed", symbol=symbol, error=str(exc))
-        raise self.retry(exc=exc, countdown=30 * (self.request.retries + 1)) from exc
+        if self.request.retries < self.max_retries:
+            raise self.retry(exc=exc, countdown=30 * (self.request.retries + 1)) from exc
+        result = {"symbol": symbol, "error": str(exc) or type(exc).__name__}
+    record_outcome(job_id, result)
+    return result
 
 
-@app.task(bind=True, name="worker.tasks.run_full_scan", time_limit=3600)
+@app.task(name="worker.tasks.finalize_full_scan")
+@celery_task_timer("finalize_full_scan")
+def finalize_full_scan(results, job_id: str, regime: str, total: int):
+    from worker import jobs
+    from worker.scanning import finalize_scan
+
+    try:
+        return finalize_scan(results, job_id, regime, total)
+    except Exception as exc:
+        jobs.finish_job(job_id, error=str(exc) or type(exc).__name__)
+        raise
+
+
+@app.task(name="worker.tasks.fail_full_scan", ignore_result=True)
+def fail_full_scan(job_id: str):
+    from worker import jobs
+
+    jobs.finish_job(job_id, error="A distributed scan task failed before finalization")
+
+
+@app.task(bind=True, name="worker.tasks.run_full_scan")
 @celery_task_timer("run_full_scan")
-def run_full_scan(self):
-    """
-    Orchestrate a full-universe scan by fanning out individual stock scans.
-    Records total scan duration via Prometheus.
-    """
-    from celery import group
+def run_full_scan(self, job_id: str | None = None, regime: str | None = None):
+    """Replace the coordinator with a chord. No worker waits on another task."""
+    from celery import chord
+    from celery.exceptions import Ignore
 
+    from worker import jobs
+    from worker.scanning import prepare_market_data, scan_plan
+
+    job_id = job_id or self.request.id
+    if not job_id:
+        raise RuntimeError("Distributed scan needs a task ID")
     try:
-        from ticker_list import STOCK_LIST  # type: ignore
-
-        symbols = STOCK_LIST if isinstance(STOCK_LIST, list) else list(STOCK_LIST)
-
-        regime = "SIDEWAYS"
-        cached_regime = cache.get_regime()
-        if cached_regime:
-            regime = cached_regime.get("regime", "SIDEWAYS")
-
-        set_regime(regime)
-        logger.info("full_scan.started", symbol_count=len(symbols), regime=regime)
-
-        with timed_scan():
-            job = group(scan_single_stock.s(symbol, regime) for symbol in symbols)
-            result = job.apply_async()
-            results = result.get(timeout=2400, propagate=False)
-
-        successful = [r for r in results if isinstance(r, dict) and "error" not in r]
-        failed = len(results) - len(successful)
-        logger.info("full_scan.completed", success=len(successful), failed=failed)
-
-        if successful:
-            import pandas as pd
-
-            from db.repository import save_multibaggers
-
-            df = pd.DataFrame(successful)
-            save_multibaggers(df)
-
-        return {
-            "total": len(symbols),
-            "success": len(successful),
-            "failed": failed,
-            "regime": regime,
-            "completed_at": datetime.now().isoformat(),
-        }
-
+        if jobs.get_job(job_id) is None:
+            reserved_id, created = jobs.create_job(job_id, self.name, "celery", "scan")
+            if not created:
+                return {"task_id": reserved_id, "status": "already_running"}
+        if not jobs.start_job(job_id):
+            existing = jobs.get_job(job_id)
+            if existing and existing["status"] in {"running", "finalizing", "completed", "partial"}:
+                return existing["result"] or {"task_id": job_id, "status": existing["status"]}
+            raise RuntimeError("Scan job was canceled or expired before execution")
+        symbols, chosen, version = scan_plan(regime)
+        jobs.set_scan_plan(job_id, len(symbols), chosen)
+        set_regime(chosen)
+        prepare_market_data()
+        workflow = chord(
+            [scan_single_stock.s(symbol, chosen, version, job_id) for symbol in symbols],
+            finalize_full_scan.s(job_id, chosen, len(symbols)),
+        )
+        workflow.link_error(fail_full_scan.si(job_id))
     except Exception as exc:
-        logger.error("full_scan.failed", error=str(exc))
-        return {"error": str(exc)}
+        jobs.finish_job(job_id, error=str(exc) or type(exc).__name__)
+        raise
+    # Task.replace preserves the original task ID on the chord callback and
+    # releases the coordinator slot immediately.
+    try:
+        return self.replace(workflow)
+    except Ignore:
+        raise
+    except Exception as exc:
+        jobs.finish_job(job_id, error=str(exc) or type(exc).__name__)
+        raise
 
 
 # ════════════════════════════════════════════════════════════════════════════

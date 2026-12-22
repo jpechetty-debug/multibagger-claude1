@@ -94,11 +94,13 @@ def scan_master_picks():
                 sym = stock.get("Symbol", "")
                 sym_with_ns = sym if sym.endswith((".NS", ".BO")) else sym + ".NS"
                 bt = batch_bt_results.get(sym_with_ns, batch_bt_results.get(sym, {}))
+                if bt.get("status") != "OK":
+                    bt = {}
 
-                stock["Backtest_CAGR"] = bt.get("cagr", 0.0)
-                stock["Backtest_Win_Rate"] = bt.get("win_rate", 0.0)
-                stock["Backtest_Max_DD"] = bt.get("max_drawdown", 0.0)
-                stock["Backtest_Sharpe"] = bt.get("sharpe_ratio", 0.0)
+                stock["Backtest_CAGR"] = bt.get("cagr")
+                stock["Backtest_Win_Rate"] = bt.get("win_rate")
+                stock["Backtest_Max_DD"] = bt.get("max_drawdown")
+                stock["Backtest_Sharpe"] = bt.get("sharpe_ratio")
 
         # Save to DB first to avoid data loss if printing fails
         try:

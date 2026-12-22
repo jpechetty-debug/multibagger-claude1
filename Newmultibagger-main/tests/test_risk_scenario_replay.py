@@ -18,12 +18,16 @@ def _sample_portfolio():
     ]
 
 
-@pytest.mark.slow
+@pytest.fixture(autouse=True)
+def offline_beta(monkeypatch):
+    monkeypatch.setattr("modules.risk.stress_test._calculate_1yr_beta", lambda _symbol: None)
+
+
 def test_adversarial_replay_structure():
     replay = run_adversarial_scenario_replay(_sample_portfolio(), base_vix=18.0)
 
     assert replay["base_vix"] == 18.0
-    assert replay["portfolio_beta"] > 0
+    assert replay["portfolio_beta"] == pytest.approx(1.333)
     assert isinstance(replay["scenarios"], list)
     assert len(replay["scenarios"]) == 3
     assert replay["worst_case"] is not None
@@ -36,7 +40,6 @@ def test_adversarial_replay_structure():
         assert "estimated_drawdown_pct" in scenario
 
 
-@pytest.mark.slow
 def test_adversarial_replay_worst_case_is_liquidity_freeze():
     replay = run_adversarial_scenario_replay(_sample_portfolio(), base_vix=20.0)
     assert replay["worst_case"]["name"] == "Liquidity Freeze"

@@ -1,9 +1,8 @@
 import asyncio
 import os
-import sys
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
 
 from core.observability.logger import get_logger
@@ -156,26 +155,59 @@ async def websocket_prices(websocket: WebSocket):
 
 # ── REST endpoints ────────────────────────────────────────────────────────────
 
-@router.post("/api/rescan-universe")
+async def _submit_scan():
+    import config
+    from modules.cache import regime_cache
+    from worker import jobs
+    from worker.task_bus import WorkerUnavailable, dispatch, get_mode
+
+    try:
+        mode = get_mode()
+        if mode == "celery":
+            from worker.tasks import run_full_scan as scan
+        else:
+            from worker.scanning import run_full_scan_local as scan
+
+        regime = config.FORCED_REGIME or (regime_cache.get_payload() or {}).get("regime")
+        task_id = await dispatch(scan, regime=regime, _kind="scan", _pass_job_id=True,
+                                 _task_options={"queue": "screening"})
+        job = await asyncio.to_thread(jobs.get_job, task_id)
+        return {"task_id": task_id, "mode": job["mode"], "job_status": job["status"],
+                "status_url": f"/api/scan/{task_id}"}
+    except WorkerUnavailable as exc:
+        api_logger.warning("scan.dispatch_failed", error=str(exc))
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+@router.post("/api/rescan-universe", status_code=202)
 async def rescan_universe():
-    """Trigger the recan_universe script in the background."""
-    script_path = str(Path(__file__).resolve().parent.parent / "scripts" / "internal" / "recan_universe.py")
-    await asyncio.create_subprocess_exec(sys.executable, script_path, "--confirm")
-    return {"status": "accepted", "message": "Rescan initiated"}
+    """Trigger the same tracked full-universe scan used by /api/scan."""
+    return {"status": "accepted", "message": "Rescan initiated", **await _submit_scan()}
 
 
-@router.post("/api/scan")
+@router.post("/api/scan", status_code=202)
 @limiter.limit("2/minute")
 async def run_scan(request: Request):
     """Trigger full market scan."""
-    try:
-        from worker.task_bus import dispatch
-        from worker.tasks import run_full_scan
+    return {"status": "scan_initiated", **await _submit_scan()}
 
-        task_id = await dispatch(run_full_scan, _task_options={"queue": "screening"})
-        return {"status": "scan_initiated", "task_id": task_id, "mode": "async"}
-    except Exception as e:
-        return {"error": str(e)}
+
+@router.get("/api/scan/{task_id}")
+async def scan_status(task_id: str):
+    """Return durable status, progress and final result for a scan job."""
+    from worker.jobs import get_job
+
+    job = await asyncio.to_thread(get_job, task_id)
+    if job is None or job["kind"] != "scan":
+        raise HTTPException(status_code=404, detail="Scan job not found")
+    return job
+
+
+@router.get("/api/scan")
+async def scan_worker_status():
+    from worker.task_bus import get_bus_status
+
+    return get_bus_status()
 
 
 @router.post("/api/refresh-prices")

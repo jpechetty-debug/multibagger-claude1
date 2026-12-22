@@ -239,7 +239,7 @@ def test_walk_forward_strategy_backtest_trains_past_only_and_reports_portfolio_m
     )
 
     price_dates = pd.date_range("2024-01-31", periods=9, freq="ME")
-    pit_dates = price_dates[:-1]
+    pit_dates = price_dates[:-1] - pd.Timedelta(days=1)
     rows = []
     score_map = {"AAA.NS": 90.0, "BBB.NS": 50.0, "CCC.NS": 10.0}
     for date in pit_dates:
@@ -289,20 +289,32 @@ def test_walk_forward_strategy_backtest_trains_past_only_and_reports_portfolio_m
     assert result["status"] == "OK"
     assert result["strategy"] == "xgboost_walk_forward"
     assert result["rebalance_frequency"] == "M"
-    assert result["folds"] == 5
+    # The immediately preceding label ends on the test entry session.
+    assert result["folds"] == 4
     assert result["gross_cagr"] > result["cagr"]
     assert result["transaction_cost_drag"] > 0
     assert result["benchmark_status"] == "OK"
     assert result["alpha_cagr"] > 0
     assert result["turnover"] == pytest.approx(1.0)
-    assert result["avg_turnover"] == pytest.approx(0.2)
+    assert result["avg_turnover"] == pytest.approx(0.25)
     assert download_calls[0]["interval"] == "1d"
 
     for fold in result["fold_details"]:
         assert fold["selected_symbols"] == ["AAA.NS"]
-        assert pd.Period(fold["train_end_period"], freq="M") < pd.Period(
+        assert pd.Period(fold["train_end_period"], freq="M") + 1 < pd.Period(
             fold["test_period"], freq="M"
         )
+
+    # If a previously selected winner has no exit quote, the fold must not
+    # quietly replace it with a survivor.
+    fake_download.loc[price_dates[-1], ("AAA.NS", "Close")] = np.nan
+    partial = engine.run_walk_forward_strategy_backtest(
+        ["AAA", "BBB", "CCC"], min_train_periods=3,
+        rebalance_frequency="monthly", top_quantile=0.67, min_positions=1,
+    )
+    assert partial["status"] == "PARTIAL"
+    assert partial["incomplete_folds"][-1]["selected_symbols"] == ["AAA.NS"]
+    assert partial["incomplete_folds"][-1]["missing_return_symbols"] == ["AAA.NS"]
 
 
 def test_walk_forward_min_positions_prevents_single_stock_concentration(monkeypatch):
@@ -327,7 +339,7 @@ def test_walk_forward_min_positions_prevents_single_stock_concentration(monkeypa
     )
 
     price_dates = pd.date_range("2024-01-31", periods=9, freq="ME")
-    pit_dates = price_dates[:-1]
+    pit_dates = price_dates[:-1] - pd.Timedelta(days=1)
     rows = []
     score_map = {"AAA.NS": 90.0, "BBB.NS": 50.0, "CCC.NS": 10.0}
     for date in pit_dates:
@@ -380,3 +392,28 @@ def test_walk_forward_min_positions_prevents_single_stock_concentration(monkeypa
     )
     for fold in result_no_floor["fold_details"]:
         assert fold["selected_symbols"] == ["AAA.NS"]
+
+
+def test_common_period_sessions_do_not_fill_missing_prices(monkeypatch):
+    engine = _load_backtest_engine_module(monkeypatch)
+    sessions = pd.to_datetime(["2024-01-31", "2024-02-29", "2024-03-29"])
+    prices = pd.DataFrame({"A": [100, np.nan, 121], "B": [100, 110, 121]}, index=sessions)
+    returns = engine._forward_period_returns(prices, "M")
+    assert returns["A"].isna().all()
+    assert returns["B"].tolist() == pytest.approx([0.10, 0.10])
+    dates = pd.Series(pd.to_datetime(["2024-02-28", "2024-02-29", "2024-03-30"]))
+    periods = engine._rebalance_periods(dates, sessions, "M")
+    assert periods.astype(str).tolist() == ["2024-02", "2024-03", "2024-04"]
+
+
+def test_quarterly_benchmark_annualization_and_missing_coverage(monkeypatch):
+    engine = _load_backtest_engine_module(monkeypatch)
+    dates = pd.period_range("2024Q1", periods=2, freq="Q")
+    strategy = pd.Series([0.10, 0.10], index=dates)
+    benchmark = pd.Series([0.05, 0.05], index=dates)
+    result = engine.benchmark_metrics(strategy, benchmark, periods_per_year=4)
+    assert result["benchmark_cagr"] == pytest.approx((1.05**4 - 1) * 100)
+    assert result["alpha_cagr"] == pytest.approx((1.10**4 - 1.05**4) * 100)
+    assert result["benchmark_matched_periods"] == 2
+    assert engine.benchmark_metrics(strategy, benchmark.iloc[:1], 4)["benchmark_status"] == "PARTIAL"
+    assert engine.benchmark_metrics(strategy, pd.Series(dtype=float), 4)["alpha_cagr"] is None

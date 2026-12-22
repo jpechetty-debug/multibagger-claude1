@@ -308,6 +308,26 @@ def optuna_optimize(
     optuna = _get_optuna()
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 
+    from modules.scoring.walk_forward import prepare_validation_frame
+
+    train_df, _ = prepare_validation_frame(train_df)
+    dates = pd.Index(train_df["as_of_date"].unique()).sort_values()
+    if cv_folds < 2 or len(dates) <= cv_folds:
+        raise ValueError("Not enough distinct dates for chronological optimization")
+    initial = len(dates) // (cv_folds + 1)
+    while initial < len(dates) and (train_df["label_end_date"] < dates[initial]).sum() < 10:
+        initial += 1
+    if len(dates) - initial < cv_folds:
+        raise ValueError("Not enough mature non-overlapping labels for chronological optimization folds")
+    folds = []
+    for validation_dates in np.array_split(dates[initial:].to_numpy(), cv_folds):
+        first, last = validation_dates[0], validation_dates[-1]
+        train_idx = train_df.index[(train_df["as_of_date"] < first) & (train_df["label_end_date"] < first)]
+        val_idx = train_df.index[train_df["as_of_date"].between(first, last)]
+        if len(train_idx) >= 10 and len(val_idx) >= 2:
+            folds.append((train_idx, val_idx))
+    if len(folds) < cv_folds:
+        raise ValueError("Not enough mature non-overlapping labels for chronological optimization folds")
     X = _sanitize_features(train_df[FEATURES])
     y = train_df["forward_return"].values
 
@@ -323,17 +343,14 @@ def optuna_optimize(
             "reg_lambda":       trial.suggest_float("reg_lambda",     **_OPTUNA_SEARCH_SPACE["reg_lambda"]),
         }
 
-        from sklearn.model_selection import KFold
-
-        kf = KFold(n_splits=cv_folds, shuffle=True, random_state=42)
         fold_scores: list[float] = []
 
-        for train_idx, val_idx in kf.split(X):
+        for train_idx, val_idx in folds:
             X_tr, X_val = X.iloc[train_idx], X.iloc[val_idx]
             y_tr, y_val = y[train_idx], y[val_idx]
 
             model = _make_xgb_regressor(params)
-            model.fit(X_tr, y_tr, eval_set=[(X_val, y_val)], verbose=False)
+            model.fit(X_tr, y_tr, verbose=False)
             preds = model.predict(X_val)
 
             # Spearman IC as the optimization target (higher is better)
@@ -387,7 +404,7 @@ def _build_training_frame(df: pd.DataFrame) -> pd.DataFrame:
     train_df = build_training_targets(df, horizon_months=TARGET_HORIZON_MONTHS)
     if not train_df.empty:
         # Features come precomputed from load_pit_with_features; just sanitize
-        train_df[FEATURES] = _sanitize_features(train_df[FEATURES])
+        train_df[FEATURES] = _sanitize_features(train_df)
     return train_df
 
 def train_hybrid_model() -> bool:
@@ -396,43 +413,23 @@ def train_hybrid_model() -> bool:
     # 1. PIT feature snapshots (fundamentals_pit) with extended features
     from modules.target_engineering import load_pit_with_features
     raw_df = load_pit_with_features()
-    if raw_df.empty:
-        _log.warning("No PIT feature rows available")
-        return False
-
-    if len(raw_df) < 20:
-        _log.info("Insufficient PIT rows", rows=len(raw_df), minimum=20)
-        return False
-
-    # 2. Construct forward-return targets
     train_df = _build_training_frame(raw_df)
+    from modules.holdout import split_holdout
+    train_only, _ = split_holdout(train_df)
 
-    if train_df.empty or len(train_df) < 10:
-        _log.info("Too few rows with valid forward returns", rows=len(train_df))
+    validation = walk_forward_validate(train_df)
+    validation.update({"source_rows": raw_df.attrs.get("source_rows", len(raw_df)),
+                       "eligible_snapshots": len(raw_df), "labeled_rows": len(train_df),
+                       "horizon_months": TARGET_HORIZON_MONTHS})
+    if validation.get("status") != "OK" or len(train_only) < 10:
+        previous = load_walk_forward_report() or {}
+        validation["model_promoted"] = False
+        validation["is_bootstrap"] = previous.get("is_bootstrap", False)
+        _save_walk_forward_report(validation)
+        _log.warning("Training deferred", reason=validation.get("reason"), rows=len(train_only))
         return False
-
-    # 3. Holdout split
-    try:
-        from modules.holdout import split_holdout
-        train_only, holdout_only = split_holdout(train_df)
-        _log.info("Holdout split", train=len(train_only), holdout=len(holdout_only))
-    except Exception as exc:
-        _log.warning("Holdout split failed — using all data", error=str(exc))
-        train_only   = train_df
-        holdout_only = pd.DataFrame()
-
-    # 4. Walk-forward validation
-    validation = walk_forward_validate(train_only)
-    if validation.get("status") == "OK":
-        _log.info(
-            "Walk-forward complete",
-            folds=validation["folds"],
-            oos_r2=validation.get("oos_r2"),
-            spearman_ic=validation.get("spearman_ic"),
-            hit_rate=validation.get("hit_rate"),
-        )
-    else:
-        _log.info("Walk-forward skipped", reason=validation.get("reason"))
+    _log.info("Walk-forward complete", folds=validation["folds"],
+              spearman_ic=validation.get("spearman_ic"))
 
     # 5. Production fit: Two-model architecture
     X = _sanitize_features(train_only[FEATURES])
@@ -477,7 +474,8 @@ def train_hybrid_model() -> bool:
         _log.warning("SHAP dominance check failed", error=str(exc))
 
     validation["shap_dominance"] = shap_dominance
-    _save_walk_forward_report(validation)
+    validation["model_promoted"] = True
+    validation["is_bootstrap"] = False
 
     # Cache SHAP expected value
     try:
@@ -492,8 +490,11 @@ def train_hybrid_model() -> bool:
     # Persist Models
     os.makedirs(os.path.dirname(MODEL_PATH), exist_ok=True)
     joblib.dump(regressor, MODEL_PATH)
-    if classifier:
+    if classifier is not None:
         joblib.dump(classifier, CLASSIFIER_PATH)
+    elif os.path.exists(CLASSIFIER_PATH):
+        os.unlink(CLASSIFIER_PATH)
+    _save_walk_forward_report(validation)
 
     _log.info("Hybrid scoring models trained and saved", path=MODEL_PATH)
     return True

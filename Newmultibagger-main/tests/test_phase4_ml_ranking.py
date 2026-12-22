@@ -52,7 +52,8 @@ def _make_synthetic_df(n: int = 100, seed: int = 42) -> pd.DataFrame:
         + rng.normal(0, 0.05, n)
     )
     data["symbol"] = [f"S{i}" for i in range(n)]
-    data["as_of_date"] = pd.date_range("2023-01-01", periods=n, freq="D")
+    data["as_of_date"] = pd.date_range("2023-01-01", periods=n, freq="W")
+    data["label_end_date"] = data["as_of_date"] + pd.DateOffset(months=3, days=1)
     return pd.DataFrame(data)
 
 
@@ -63,7 +64,8 @@ def _make_leaky_df(n: int = 100, seed: int = 42) -> pd.DataFrame:
     # Make forward_return almost perfectly correlated with 'score' alone
     data["forward_return"] = data["score"] * 0.99 + rng.normal(0, 0.001, n)
     data["symbol"] = [f"S{i}" for i in range(n)]
-    data["as_of_date"] = pd.date_range("2023-01-01", periods=n, freq="D")
+    data["as_of_date"] = pd.date_range("2023-01-01", periods=n, freq="W")
+    data["label_end_date"] = data["as_of_date"] + pd.DateOffset(months=3, days=1)
     return pd.DataFrame(data)
 
 

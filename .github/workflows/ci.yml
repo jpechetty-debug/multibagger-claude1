@@ -42,9 +42,6 @@ jobs:
     defaults:
       run:
         working-directory: Newmultibagger-main
-    env:
-      ALPHA_VANTAGE_API_KEY: ${{ secrets.ALPHA_VANTAGE_API_KEY }}
-      DATABASE_URL: "sqlite:///test_stocks.db"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -52,8 +49,18 @@ jobs:
           python-version: "3.11"
           cache: pip
       - run: pip install -r requirements.txt -r requirements-dev.txt
-      - name: Run unit tests (exclude live/integration)
-        run: pytest -m "not live and not integration" --cov-report=xml --cov-report=term-missing -q
+      - name: Run isolated offline regression suite
+        run: >-
+          python scripts/run_regressions.py
+          --cov
+          --cov-report=term-missing --cov-report=xml:"$GITHUB_WORKSPACE/Newmultibagger-main/coverage.xml"
+          --junitxml="$GITHUB_WORKSPACE/Newmultibagger-main/test-results.xml"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: backend-regression-results
+          path: Newmultibagger-main/test-results.xml
+          if-no-files-found: warn
       - uses: codecov/codecov-action@v4
         with:
           files: Newmultibagger-main/coverage.xml
@@ -75,7 +82,7 @@ jobs:
       - run: npm ci
       - run: npm run build
       - name: Run frontend tests
-        run: npm test -- --passWithNoTests
+        run: npm test
 
   syntax-check:
     name: Syntax Gate (no BOM / parse errors)

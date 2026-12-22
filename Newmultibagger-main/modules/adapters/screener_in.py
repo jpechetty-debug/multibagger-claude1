@@ -34,9 +34,12 @@ Usage in data_service.py:
 from __future__ import annotations
 
 import asyncio
+import calendar
 import re
+import threading
 import time
 from datetime import date, datetime, timedelta
+from math import isfinite
 from typing import Any
 
 from core.observability.logger import get_logger
@@ -79,6 +82,8 @@ SCREENER_USER_AGENT = (
 
 # Global rate-limiter shared across all instances (one process = one rate limiter)
 _last_request_time: float = 0.0
+_request_lock = threading.Lock()
+QUARTERLY_SCHEMA_VERSION = 2
 
 
 # ── Helper: parse Indian number formats ──────────────────────────────────────
@@ -105,7 +110,8 @@ def _parse_indian_number(text: str | None) -> float | None:
     text = re.sub(r"[,₹\s]", "", text)
     text = re.sub(r"\s*(Cr|L|lakh|crore|%)\s*$", "", text, flags=re.IGNORECASE)
     try:
-        return float(text)
+        value = float(text)
+        return value if isfinite(value) else None
     except ValueError:
         return None
 
@@ -125,7 +131,7 @@ def _parse_date(text: str | None) -> str | None:
     """
     if not text:
         return None
-    text = str(text).strip()
+    text = re.sub(r"\s*\([SC]\)\s*$", "", str(text).strip(), flags=re.IGNORECASE).strip()
 
     # Try "30 Sep 2024" or "Sep 30, 2024"
     for fmt in ("%d %b %Y", "%b %d, %Y", "%B %d, %Y", "%Y-%m-%d"):
@@ -322,7 +328,7 @@ class ScreenerParser:
 
     # ── Cash Flow table: CFO ─────────────────────────────────────────────────
 
-    def _row_by_year(self, section_id: str, labels: tuple[str, ...]) -> dict[str, float]:
+    def _row_by_year(self, section_id: str, labels: tuple[str, ...], *, exact: bool = False) -> dict[str, float]:
         """Return {column header: value} for the first row whose label starts with any of ``labels``.
 
         Screener appends an expand button to row labels ("Net Profit+"), so labels
@@ -339,7 +345,7 @@ class ScreenerParser:
             if not cells:
                 continue
             label = cells[0].get_text(strip=True).lower().rstrip("+").strip()
-            if not label.startswith(labels):
+            if not (label in labels if exact else label.startswith(labels)):
                 continue
             values: dict[str, float] = {}
             for header, cell in zip(headers[1:], cells[1:], strict=False):
@@ -412,48 +418,93 @@ class ScreenerParser:
 
     # ── Quarterly results: YoY growth for earnings acceleration ─────────────
 
+    def _quarter_headers(self) -> dict[date, tuple[int, str]]:
+        """Map actual reporting periods to their table column positions."""
+        section = self.soup.find("section", {"id": "quarters"})
+        table = section.find("table") if isinstance(section, Tag) else None
+        if not isinstance(table, Tag):
+            return {}
+        periods = {}
+        for index, header in enumerate(table.select("thead th")):
+            if index == 0:
+                continue
+            label = header.get_text(strip=True)
+            parsed = _parse_date(label)
+            if parsed:
+                suffix = re.search(r"\(([SC])\)\s*$", label, re.IGNORECASE)
+                periods[date.fromisoformat(parsed)] = (index, suffix.group(1).upper() if suffix else "")
+        return periods
+
     def _get_quarterly_growth(self) -> dict[str, float]:
-        """YoY growth of the latest and previous quarter vs the same quarter a year earlier (no seasonality)."""
-        sales = self._row_by_year("quarters", ("sales", "revenue"))
-        pat = self._row_by_year("quarters", ("net profit",))
-        quarters = list(sales)
+        """Compare exact calendar quarters, positive profit bases, and reported margins."""
+        periods = self._quarter_headers()
+        if not periods:
+            return {}
+        latest = max(periods)
+        latest_basis = periods[latest][1]
 
-        def year_ago(header: str) -> str | None:
-            parts = header.split()
-            if len(parts) != 2 or not parts[1].isdigit():
-                return None
-            return f"{parts[0]} {int(parts[1]) - 1}"
+        def comparable(period):
+            return period in periods and periods[period][1] == latest_basis
 
-        def yoy(series: dict[str, float], back: int) -> float | None:
-            if len(quarters) <= back:
-                return None
-            q = quarters[-1 - back]
-            base = series.get(year_ago(q) or "")
-            curr = series.get(q)
-            if curr is None or not base:
-                return None
-            return round((curr - base) / abs(base) * 100, 2)
+        def series(labels, *, exact=True):
+            return {date.fromisoformat(parsed): value
+                    for header, value in self._row_by_year("quarters", labels, exact=exact).items()
+                    if (parsed := _parse_date(header)) and isfinite(value)}
 
+        sales = series(("sales", "revenue", "revenue from operations"))
+        pat = series(("net profit", "profit after tax"))
+        operating_profit = series(("operating profit",))
+        reported_opm = series(("opm", "operating profit margin"), exact=False)
+
+        def earlier(months):
+            year, month = divmod(latest.year * 12 + latest.month - 1 - months, 12)
+            return date(year, month + 1, calendar.monthrange(year, month + 1)[1])
+
+        def growth(values, current, base):
+            if not comparable(current) or not comparable(base):
+                return None
+            new, old = values.get(current), values.get(base)
+            return round((new / old - 1) * 100, 2) if new is not None and old is not None and old > 0 else None
+
+        def margin(values, period):
+            if not comparable(period):
+                return None
+            revenue = sales.get(period)
+            profit = values.get(period)
+            return round(profit / revenue * 100, 2) if revenue is not None and revenue > 0 and profit is not None else None
+
+        def opm(period):
+            if not comparable(period):
+                return None
+            # Derive from reported operating profit first to avoid rounded OPM rows.
+            calculated = margin(operating_profit, period)
+            return calculated if calculated is not None else reported_opm.get(period)
+
+        previous, year_ago, previous_year_ago = earlier(3), earlier(12), earlier(15)
         out = {
-            "Qtr_Sales_YoY%": yoy(sales, 0),
-            "Qtr_Sales_YoY_Prev%": yoy(sales, 1),
-            "Qtr_PAT_YoY%": yoy(pat, 0),
-            "Qtr_PAT_YoY_Prev%": yoy(pat, 1),
+            "Qtr_Sales_YoY%": growth(sales, latest, year_ago),
+            "Qtr_Sales_YoY_Prev%": growth(sales, previous, previous_year_ago),
+            "Qtr_PAT_YoY%": growth(pat, latest, year_ago),
+            "Qtr_PAT_YoY_Prev%": growth(pat, previous, previous_year_ago),
+            "Qtr_PAT_QoQ%": growth(pat, latest, previous),
+            "Qtr_PAT_Cr": pat.get(latest),
+            "Qtr_PAT_Year_Ago_Cr": pat.get(year_ago) if comparable(year_ago) else None,
+            "Qtr_NPM%": margin(pat, latest),
+            "Qtr_NPM_Year_Ago%": margin(pat, year_ago),
+            "Qtr_OPM%": opm(latest),
+            "Qtr_OPM_Year_Ago%": opm(year_ago),
         }
-        if len(quarters) >= 2 and pat.get(quarters[-2]):
-            prev = pat[quarters[-2]]
-            out["Qtr_PAT_QoQ%"] = round((pat.get(quarters[-1], prev) - prev) / abs(prev) * 100, 2)
-        if quarters:
-            latest, ago = quarters[-1], year_ago(quarters[-1]) or ""
-            if sales.get(latest) and latest in pat:
-                out["Qtr_NPM%"] = round(pat[latest] / sales[latest] * 100, 2)
-            if sales.get(ago) and ago in pat:
-                out["Qtr_NPM_Year_Ago%"] = round(pat[ago] / sales[ago] * 100, 2)
+        # Use actual consecutive quarters. Missing quarters cannot be interpolated.
+        margins = [opm(earlier(offset)) for offset in (9, 6, 3, 0)]
+        if all(value is not None for value in margins):
+            from modules.quarterly_results import _margin_expansion_slope
+
+            out["Margin_Expansion_Slope"] = _margin_expansion_slope([{"margin": value} for value in margins])
         return {k: v for k, v in out.items() if v is not None}
 
     # ── Quarterly results: pub_date for PIT ──────────────────────────────────
 
-    def _get_quarterly_dates(self) -> dict[str, str | None]:
+    def _get_quarterly_dates(self) -> dict[str, Any]:
         """Extract the most recent quarterly result announcement date.
 
         Screener shows a "Result Date" column in the quarterly results table.
@@ -465,9 +516,10 @@ class ScreenerParser:
                 "As_Of_Date":   "2024-10-30",   # date results were announced
             }
         """
-        result: dict[str, str | None] = {
+        result: dict[str, Any] = {
             "Quarter_End": None,
             "As_Of_Date": None,
+            "Quarterly_Date_Estimated": None,
         }
         section = self.soup.find("section", {"id": "quarters"})
         if not isinstance(section, Tag):
@@ -477,20 +529,15 @@ class ScreenerParser:
         if not isinstance(table, Tag):
             return result
 
-        # Header row: find which column is "Sep 2024" style (quarter) and "Result Date"
-        header = table.find("thead")
-        if not isinstance(header, Tag):
+        periods = self._quarter_headers()
+        if not periods:
             return result
-
-        header_cells = [th.get_text(strip=True) for th in header.find_all("th")]
-        # Most recent quarter is usually the last column in the header
-        # Header example: ["", "Sep 2022", "Dec 2022", ..., "Sep 2024"]
-        # Find "Result Date" row in tbody
+        latest = max(periods)
+        latest_column, basis = periods[latest]
         tbody = table.find("tbody")
         if not isinstance(tbody, Tag):
             return result
 
-        latest_quarter: str | None = None
         latest_result_date: str | None = None
 
         for row in tbody.find_all("tr"):
@@ -501,31 +548,20 @@ class ScreenerParser:
                 continue
             label = cells[0].get_text(strip=True).lower()
 
-            if "result date" in label or "ann" in label:
-                # The result dates row — most recent is the last column
-                date_cells = [c.get_text(strip=True) for c in cells[1:] if c.get_text(strip=True)]
-                if date_cells:
-                    latest_result_date = _parse_date(date_cells[-1])
+            if "result date" in label or "announcement date" in label:
+                if len(cells) > latest_column:
+                    latest_result_date = _parse_date(cells[latest_column].get_text(strip=True))
+                break
 
-        # The most recent quarter comes from the last header column
-        if len(header_cells) >= 2:
-            for h in reversed(header_cells[1:]):
-                if h and h not in ("", "TTM", "YoY"):
-                    latest_quarter = _parse_date(h)
-                    break
-
-        result["Quarter_End"] = latest_quarter
-        if latest_result_date:
+        result["Quarter_End"] = latest.isoformat()
+        result["Quarterly_Source"] = {"S": "screener_in_standalone", "C": "screener_in_consolidated"}.get(basis, "screener_in")
+        if latest_result_date and date.fromisoformat(latest_result_date) > latest:
             result["As_Of_Date"] = latest_result_date
-        elif latest_quarter:
-            try:
-                q_dt = date.fromisoformat(latest_quarter)
-                lag_days = 60 if q_dt.month == 3 else 45
-                result["As_Of_Date"] = (q_dt + timedelta(days=lag_days)).isoformat()
-            except Exception:
-                result["As_Of_Date"] = latest_quarter
+            result["Quarterly_Date_Estimated"] = False
         else:
-            result["As_Of_Date"] = None
+            lag_days = 60 if latest.month == 3 else 45
+            result["As_Of_Date"] = (latest + timedelta(days=lag_days)).isoformat()
+            result["Quarterly_Date_Estimated"] = True
 
         return result
 
@@ -765,6 +801,10 @@ class ScreenerParser:
             # ── PIT dates (critical for enforce_pit_gate)
             "Quarter_End":       dates.get("Quarter_End"),
             "As_Of_Date":        dates.get("As_Of_Date"),
+            "Quarterly_As_Of_Date": dates.get("As_Of_Date"),
+            "Quarterly_Date_Estimated": dates.get("Quarterly_Date_Estimated"),
+            "Quarterly_Source": dates.get("Quarterly_Source"),
+            "_quarterly_schema_version": QUARTERLY_SCHEMA_VERSION,
 
             # ── Classification
             "Sector":            sector,
@@ -817,10 +857,11 @@ class ScreenerInProvider(DataProvider):
     def _rate_limit(self) -> None:
         """Enforce minimum delay between requests (module-level shared state)."""
         global _last_request_time
-        elapsed = time.monotonic() - _last_request_time
-        if elapsed < SCREENER_MIN_DELAY:
-            time.sleep(SCREENER_MIN_DELAY - elapsed)
-        _last_request_time = time.monotonic()
+        with _request_lock:
+            elapsed = time.monotonic() - _last_request_time
+            if elapsed < SCREENER_MIN_DELAY:
+                time.sleep(SCREENER_MIN_DELAY - elapsed)
+            _last_request_time = time.monotonic()
 
     def _fetch_html(self, url: str) -> str | None:
         """Fetch Screener.in HTML using curl_cffi to bypass Cloudflare.

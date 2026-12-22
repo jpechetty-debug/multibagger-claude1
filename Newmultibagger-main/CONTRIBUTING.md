@@ -37,19 +37,25 @@ PRs require:
 ## Running tests
 
 ```bash
-# Unit tests only (fast, no external API calls)
-pytest -m "not live and not integration"
+# Complete offline backend suite (includes isolated integration tests)
+python scripts/run_regressions.py
 
-# Full suite (requires API keys + running DB)
-pytest
+# Unit tests only
+python scripts/run_regressions.py -m "not live and not integration"
 
 # Single module
-pytest tests/test_scoring_engine.py -v
+python scripts/run_regressions.py tests/test_scoring_engine.py -v
 ```
 
-Mark any test that calls yfinance / Alpha Vantage / NSE with `@pytest.mark.live`.  
-Mark any test that needs a populated DB with `@pytest.mark.integration`.  
-CI skips both; they run manually or in a nightly job.
+Run from the application directory using the development environment
+(`pip install -r requirements-dev.txt`). The regression runner copies the current
+working-tree code and fixtures into a temporary directory and creates isolated SQLite,
+worker job, model and cache files.
+
+Mark any test that calls a live provider with `@pytest.mark.live`.
+Integration tests should use disposable databases and mocked external services.
+CI runs the offline integration tests alongside unit tests. Run live checks explicitly
+with `python scripts/run_regressions.py -m live` when provider access is available.
 
 ## Adding a new module
 

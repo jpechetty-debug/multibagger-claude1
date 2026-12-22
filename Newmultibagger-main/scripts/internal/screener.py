@@ -251,10 +251,9 @@ def _is_present_metric(value):
     return float(value) != 0.0
 
 
-def rating_for_score(score, value_gap=0):
+def rating_for_score(score, value_gap=None):
     """Rating with the V6 valuation gate (Elite requires value gap >= -10%)."""
-    vg = value_gap if value_gap is not None else 0
-    if score >= 80 and vg >= -10:
+    if score >= 80 and _is_finite_number(value_gap) and float(value_gap) >= -10:
         return "Strong Buy (Elite)"
     if score >= 65:
         return "Buy"
@@ -700,6 +699,7 @@ def validate_score_distribution(results):
 
 # Global Cache for Benchmark
 BENCHMARK_6M_RETURN = None
+BENCHMARK_6M_RETURN_DATE = None
 
 
 def relative_strength(stock_ret_pct, bench_ret_pct):
@@ -708,51 +708,53 @@ def relative_strength(stock_ret_pct, bench_ret_pct):
     A plain ratio of returns flips sign when the benchmark is down, so a stock
     up 200% scored worse than one down 80%.
     """
-    bench_growth = 1 + (bench_ret_pct or 0) / 100
+    if not _is_finite_number(stock_ret_pct) or not _is_finite_number(bench_ret_pct):
+        return None
+    bench_growth = 1 + float(bench_ret_pct) / 100
     if bench_growth <= 0:
         return None
     return round((1 + stock_ret_pct / 100) / bench_growth, 2)
 
 
-def get_benchmark_return():
-    """Fetches Nifty 50 6M Return once per run."""
-    global BENCHMARK_6M_RETURN
-    if BENCHMARK_6M_RETURN is not None:
+def get_benchmark_return(start_date=None, end_date=None):
+    """Use the same Nifty and stock trading dates when they are available."""
+    global BENCHMARK_6M_RETURN, BENCHMARK_6M_RETURN_DATE
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    if start_date is not None and end_date is not None:
+        from modules.adapters.bhavcopy_history import nifty_close
+
+        first, last = nifty_close(start_date), nifty_close(end_date)
+        if first is not None and last is not None:
+            return (last / first - 1) * 100
+    elif BENCHMARK_6M_RETURN_DATE == today:
         return BENCHMARK_6M_RETURN
 
     try:
         nifty = yf.Ticker("^NSEI")
         hist = nifty.history(period="1y")  # Get 1y to be safe
 
-        # --- MARKET CLOSED FIX (Dynamic) ---
-        today = datetime.now().date()
-        from modules.data_service import get_data_manager
-
-        is_valid_trading_day = today in get_data_manager().valid_trading_days
-        is_holiday_or_weekend = not is_valid_trading_day
-
         if not hist.empty and "Close" in hist.columns:
             hist = hist.dropna(subset=["Close"])
-            if (
-                len(hist) >= 2
-                and "Volume" in hist.columns
-                and (
-                    pd.isna(hist["Volume"].iloc[-1])
-                    or hist["Volume"].iloc[-1] == 0
-                    or is_holiday_or_weekend
-                )
-            ):
-                hist = hist.iloc[:-1]
+            hist = hist[hist["Close"] > 0]
 
-        if len(hist) > 126:  # Approx 6 months trading days
+        if start_date is not None and end_date is not None:
+            by_date = hist["Close"].copy()
+            by_date.index = by_date.index.date
+            if start_date in by_date.index and end_date in by_date.index:
+                return (float(by_date.loc[end_date]) / float(by_date.loc[start_date]) - 1) * 100
+            return None
+        if len(hist) > 126 and 0 <= (today - hist.index[-1].date()).days <= 7:
             price_6m_ago = hist["Close"].iloc[-126]
             price_now = hist["Close"].iloc[-1]
             BENCHMARK_6M_RETURN = ((price_now - price_6m_ago) / price_6m_ago) * 100
             print(f"Benchmark (Nifty) 6M Return: {BENCHMARK_6M_RETURN:.2f}%")
         else:
-            BENCHMARK_6M_RETURN = 10.0  # Default fallback
+            BENCHMARK_6M_RETURN = None
     except Exception:
-        BENCHMARK_6M_RETURN = 10.0
+        if start_date is not None and end_date is not None:
+            return None
+        BENCHMARK_6M_RETURN = None
+    BENCHMARK_6M_RETURN_DATE = today
     return BENCHMARK_6M_RETURN
 
 
@@ -765,6 +767,9 @@ async def _fetch_stock_inputs(ticker_symbol, dm, include_quarterly):
     if raw.get("_fetch_error") or raw.get("error"):
         reason = raw.get("_fetch_error") or raw.get("error") or "fetch_failed"
         return {"error": {"Symbol": ticker_symbol, "_fetch_error": reason, "Data_Source": str(raw.get("source", "unknown"))}}
+
+    if raw.get("source") != "mock" and hasattr(manager, "async_fetch_pledge"):
+        raw = {**raw, **await manager.async_fetch_pledge(ticker_symbol)}
 
     info = raw.get("info", {}) if isinstance(raw.get("info", {}), dict) else {}
     ticker = TickerShim(
@@ -801,6 +806,23 @@ async def _fetch_stock_inputs(ticker_symbol, dm, include_quarterly):
         ds_logger.warning(f"History fetch failed for {ticker_symbol}: {exc}")
         hist = pd.DataFrame()
 
+    if not hist.empty:
+        # Dates and prices must describe distinct, observed trading sessions.
+        hist = hist.copy()
+        if pd.api.types.is_numeric_dtype(hist.index):
+            hist = hist.iloc[:0]
+        else:
+            index = pd.to_datetime(hist.index, errors="coerce")
+            if index.tz is not None:
+                index = index.tz_convert("Asia/Kolkata").tz_localize(None)
+            hist.index = index.normalize()
+            hist = hist.loc[hist.index.notna() & (hist.index <= pd.Timestamp(datetime.now(ZoneInfo("Asia/Kolkata")).date()))]
+            hist = hist.sort_index().loc[lambda frame: ~frame.index.duplicated(keep="last")]
+            if {"Close", "High", "Low"}.issubset(hist.columns):
+                ohlc = hist[["Close", "High", "Low"]].apply(pd.to_numeric, errors="coerce")
+                hist[["Close", "High", "Low"]] = ohlc
+                hist = hist.loc[np.isfinite(ohlc).all(axis=1) & (ohlc > 0).all(axis=1)]
+
     return {
         "raw": raw,
         "info": _merge_info(info, info_backfill),
@@ -812,7 +834,7 @@ async def _fetch_stock_inputs(ticker_symbol, dm, include_quarterly):
 
 def _calculate_technical_snapshot(ticker_symbol, hist, data_source):
     """Validate price history and calculate all technical/risk signals."""
-    if hist.empty or "Close" not in hist.columns:
+    if hist.empty or not {"Close", "High", "Low"}.issubset(hist.columns):
         return {"error": {"Symbol": ticker_symbol, "_fetch_error": "no_price_history", "Data_Source": data_source}}
 
     history_bars = int(len(hist))
@@ -842,7 +864,8 @@ def _calculate_technical_snapshot(ticker_symbol, hist, data_source):
             price_6m_ago = hist["Close"].iloc[-126]
             if price_6m_ago > 0:
                 stock_6m_ret = ((current_price - price_6m_ago) / price_6m_ago) * 100
-                rs_rating = relative_strength(stock_6m_ret, get_benchmark_return())
+                rs_rating = relative_strength(stock_6m_ret,
+                                              get_benchmark_return(hist.index[-126].date(), hist.index[-1].date()))
     except Exception:
         rs_rating = None
 
@@ -888,24 +911,22 @@ def _finalize_stock_payload(ticker_symbol, final_data, raw, estimates):
     final_data["Tier_Label"] = get_tier_label(final_data)
     final_data["Tier_Reason"] = tier_reason
 
-    from modules.quarterly_results import _margin_expansion_slope
-
-    opm_current = _finite_or_default(final_data.get("Profit_Margin%"), 0.0)
-    avg_opm = _finite_or_default(raw.get("Avg_OPM_5Y%"), opm_current)
-    if opm_current and avg_opm and opm_current != avg_opm:
-        margin_points = [
-            {"margin": avg_opm},
-            {"margin": (avg_opm + opm_current) / 2},
-            {"margin": opm_current},
-        ]
-        final_data["Margin_Expansion_Slope"] = _margin_expansion_slope(margin_points)
-    else:
-        final_data["Margin_Expansion_Slope"] = 0.0
-    final_data["Earnings_Velocity_Positive"] = final_data["Margin_Expansion_Slope"] > 0
-
     fundamentals_override = estimates.get("fundamentals_override") if estimates else None
     if fundamentals_override:
         final_data.update({key: value for key, value in fundamentals_override.items() if value is not None})
+
+    # Preserve provider observations independently of annual/analyst overrides.
+    for key in ("Qtr_Sales_YoY%", "Qtr_Sales_YoY_Prev%", "Qtr_PAT_YoY_Prev%",
+                "Qtr_PAT_Cr", "Qtr_PAT_Year_Ago_Cr", "Qtr_NPM%", "Qtr_NPM_Year_Ago%",
+                "Qtr_OPM%", "Qtr_OPM_Year_Ago%", "Margin_Expansion_Slope",
+                "Quarterly_As_Of_Date", "Quarterly_Source", "Quarterly_Date_Estimated"):
+        final_data[key] = raw.get(key)
+    final_data["Earnings_Velocity_YoY%"] = raw.get("Qtr_PAT_YoY%")
+    final_data["Earnings_Velocity_QoQ%"] = raw.get("Qtr_PAT_QoQ%")
+    if raw.get("Quarterly_Source"):
+        final_data["Quarter_End"] = raw.get("Quarter_End")
+    slope = raw.get("Margin_Expansion_Slope")
+    final_data["Earnings_Velocity_Positive"] = slope > 0 if _is_finite_number(slope) else None
 
     try:
         clean_data = StockDataPayload.clean_dict(final_data)
@@ -1020,7 +1041,7 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
 
         # Pledge Percentage (NSE specific often found in 'pledge_percent' or 'Pledge_Pct')
         pledge_pct = raw.get("Pledge_Pct")
-        if pledge_pct is None:
+        if pledge_pct is None and data_source != "yfinance":
             pledge_pct = raw.get("pledge_percent")
         if pledge_pct is None:
             pledge_pct = info.get("pledgedPercent")
@@ -1144,7 +1165,9 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
         try:
             # Screener.in quarterly YoY data; the ticker path needs yfinance
             # quarterly statements, which the data shim does not provide.
-            inflection = check_earnings_inflection(raw if raw.get("Qtr_PAT_YoY%") is not None else ticker)
+            inflection = check_earnings_inflection(
+                raw if raw.get("Quarterly_Source") or raw.get("Qtr_PAT_YoY%") is not None else ticker
+            )
             earnings_inflection_score = inflection.get("score", 0)
             earnings_accel = inflection.get("status", False)
         except Exception:
@@ -1248,8 +1271,12 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
         momentum_signal = m_est.get("momentum_signal", "STABLE") if m_est else "STABLE"
         estimate_score_adj = m_est.get("score_adjustment", 0) if m_est else 0
 
-        # Phase 22: Volume Data
-        avg_vol_10d = info.get("averageVolume10days", info.get("averageVolume", 0))
+        # Use the same ten observed sessions as the quote instead of a
+        # provider's undated average or a fabricated zero for missing data.
+        volume = pd.to_numeric(hist["Volume"].tail(10), errors="coerce") if "Volume" in hist else None
+        avg_vol_10d = None
+        if volume is not None and len(volume) == 10 and np.isfinite(volume).all() and (volume >= 0).all():
+            avg_vol_10d = float(volume.mean())
 
         # --- Phase 3.3: Liquidity Gate ---
         avg_volume_cr = (avg_vol_10d * current_price / 1e7) if avg_vol_10d and current_price else 0
@@ -1276,11 +1303,13 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
 
         q_end_val = raw.get("Quarter_End")
         as_of_val = raw.get("As_Of_Date")
-        if as_of_val and q_end_val and str(as_of_val) == str(q_end_val):
+        if as_of_val and q_end_val and (str(as_of_val) == str(q_end_val) or raw.get("Quarterly_Source")):
             try:
                 q_dt = date.fromisoformat(str(q_end_val))
                 lag_days = 60 if q_dt.month == 3 else 45
-                as_of_val = (q_dt + timedelta(days=lag_days)).isoformat()
+                # Retain the conservative PIT boundary. The provider's actual
+                # publication date is stored separately in Quarterly_As_Of_Date.
+                as_of_val = max(date.fromisoformat(str(as_of_val)), q_dt + timedelta(days=lag_days)).isoformat()
             except Exception:
                 pass
 
@@ -1291,6 +1320,7 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
             "Data_Freshness": raw.get("data_freshness"),
             "History_Bars_1Y": history_bars,
             "Last_Price_Date": last_price_date_iso,
+            "Price_History_Source": hist.attrs.get("source"),
             "Price_Age_Days": price_age_days,
             "Quarter_End": q_end_val,
             "As_Of_Date": as_of_val,
@@ -1345,6 +1375,9 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
             "ROA%": dupont["roa_pct"],
             "Median_PAT_Growth_5Y%": median_pat_growth_5y,
             "Pledge_Pct": pledge_pct,
+            "Pledge_Report_Date": raw.get("Pledge_Report_Date"),
+            "Pledge_Published_Date": raw.get("Pledge_Published_Date"),
+            "Pledge_Source": raw.get("Pledge_Source"),
             "Ret_1M": mom_features.get("ret_1m", 0),
             "Ret_3M": mom_features.get("ret_3m", 0),
             "Ret_6M": mom_features.get("ret_6m", 0),
@@ -2109,6 +2142,8 @@ def main(argv=None):
                 sym = stock.get("Symbol", "")
                 sym_with_ns = sym if sym.endswith((".NS", ".BO")) else sym + ".NS"
                 bt = batch_bt_results.get(sym_with_ns, batch_bt_results.get(sym, {}))
+                if bt.get("status") != "OK":
+                    bt = {}
 
                 # Only the top MAX_VECTORBT_SYMBOLS are backtested; the rest stay None
                 # (0.0 would read as a real 0% CAGR / win rate).

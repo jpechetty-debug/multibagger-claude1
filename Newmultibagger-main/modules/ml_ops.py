@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any
 
 import pandas as pd
@@ -161,8 +162,7 @@ def log_bootstrap_upgrade_availability(
 def run_automated_training() -> bool:
     """Execute the full ML training pipeline and record metadata on success.
 
-    Falls back to bootstrap_synthetic_model() when PIT data is insufficient
-    so the model file always exists after the first call.
+    Uses a bootstrap model only on cold start when PIT validation cannot run.
     """
     initialize_ml_metadata()
     logger.info("Starting automated ML retraining…")
@@ -174,6 +174,10 @@ def run_automated_training() -> bool:
     except Exception as exc:
         logger.warning(f"Price history update failed; training on stored prices: {exc}")
     success = train_hybrid_model()
+
+    if not success and os.path.exists(MODEL_PATH):
+        logger.warning("ML retraining deferred; existing model remains available.")
+        return False
 
     if not success:
         logger.warning(

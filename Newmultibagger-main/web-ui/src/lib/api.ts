@@ -20,6 +20,8 @@ import {
   type PortfolioState,
   type SwarmStatusResponse,
   type SwarmAlert,
+  type ScanSubmission,
+  type ScanJob,
 } from './contracts'
 
 const BASE_URL = ''
@@ -64,9 +66,9 @@ function readErrorMessage(payload: unknown, fallback: string): string {
   return fallback
 }
 
-async function fetchJson<T>(path: string, timeoutMs: number = 15000): Promise<T> {
+async function fetchJson<T>(path: string, timeoutMs: number = 15000, method = 'GET'): Promise<T> {
   const apiKey = import.meta.env.VITE_SOVEREIGN_API_KEY?.trim() || 'DEV_KEY_123'
-  const requestInit = { headers: { [API_KEY_HEADER]: apiKey } }
+  const requestInit = { headers: { [API_KEY_HEADER]: apiKey }, method }
 
   const controller = new AbortController()
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
@@ -90,41 +92,24 @@ async function fetchJson<T>(path: string, timeoutMs: number = 15000): Promise<T>
 
     return payload as T
   } catch (err: any) {
-    clearTimeout(timeoutId)
     if (err.name === 'AbortError') {
       throw new ApiError(`Request timeout for ${path} after ${timeoutMs}ms`, 408)
     }
     throw err
+  } finally {
+    clearTimeout(timeoutId)
   }
 }
 
-function normalizeAction(rating: unknown, score: number, record?: BackendStockRecord): SignalAction {
-  const normalizedRating = asString(rating).toUpperCase()
-  if (
-    normalizedRating === 'BUY' ||
-    normalizedRating === 'WATCH' ||
-    normalizedRating === 'REJECT' ||
-    normalizedRating === 'DISQUALIFIED'
-  ) {
-    // Block BUY label if data is stale (> 5 days old)
-    if (normalizedRating === 'BUY' && record) {
-      const asOfDate = record.as_of_date ?? record.As_Of_Date
-      if (asOfDate) {
-        // Phase 3.3: Normalize to UTC to avoid timezone-dependent age miscalculation
-        const asOfUtc = new Date(String(asOfDate) + 'T00:00:00Z').getTime()
-        const nowUtc = Date.now()
-        const ageDays = Math.floor((nowUtc - asOfUtc) / 86400000)
-        if (ageDays > 5) return 'WATCH'
-      }
-    }
-    return normalizedRating
+function normalizeAction(record: BackendStockRecord, score: number): SignalAction {
+  const rating = asString(record.signal_action ?? record.rating ?? record.Rating).toUpperCase()
+  const actions: Record<string, SignalAction> = {
+    BUY: 'BUY', 'STRONG BUY': 'BUY', 'STRONG BUY (ELITE)': 'BUY',
+    WATCH: 'WATCH', HOLD: 'WATCH', REJECT: 'REJECT', AVOID: 'REJECT', DISQUALIFIED: 'DISQUALIFIED',
   }
-
-  // Institutional Grade Thresholds (v3.5 Hardening)
-  if (score >= 92) return 'BUY'           // Radical High Conviction
-  if (score >= 80) return 'WATCH'         // Potential Candidates
-  if (score >= 60) return 'REJECT'        // Neutral/Weak
-  return 'DISQUALIFIED'                   // Junk/Incomplete
+  const action = actions[rating] ?? (score >= 92 ? 'BUY' : score >= 80 ? 'WATCH' : score >= 60 ? 'REJECT' : 'DISQUALIFIED')
+  // Missing eligibility from an older API is unknown and cannot authorize a BUY.
+  return action === 'BUY' && record.buy_eligible !== true ? 'WATCH' : action
 }
 
 export function normalizeStockRecord(record: BackendStockRecord): SignalData {
@@ -137,7 +122,9 @@ export function normalizeStockRecord(record: BackendStockRecord): SignalData {
   const convictionScore = asNumber(
     record.conviction_score ?? record.Conviction_Score,
   )
-  const asOfDate = asString(record.as_of_date ?? record.As_Of_Date, '') || null
+  const asOfDate = record.freshness_source_date === null
+    ? null
+    : asString(record.freshness_source_date ?? record.as_of_date ?? record.As_Of_Date, '') || null
   const dataQuality = asNumber(record.data_quality ?? record.Data_Quality, 0)
   const dataQualityFlags = asString(record.data_quality_flags ?? record.Data_Quality_Flags, '')
 
@@ -147,12 +134,20 @@ export function normalizeStockRecord(record: BackendStockRecord): SignalData {
     price,
     changePct,
     score,
-    action: normalizeAction(record.rating ?? record.Rating, score, record),
+    action: normalizeAction(record, score),
     sector,
     convictionScore,
     asOfDate,
     dataQuality,
     dataQualityFlags,
+    freshnessStatus: record.freshness_status ?? 'UNKNOWN',
+    freshnessAgeDays: typeof record.freshness_age_days === 'number' ? record.freshness_age_days : null,
+    freshnessReason: asString(record.freshness_reason, 'Freshness eligibility unavailable'),
+    buyEligible: record.buy_eligible === true,
+    pickStatus: record.pick_status ?? null,
+    pickRank: typeof record.pick_rank === 'number' ? record.pick_rank : null,
+    pickScore: typeof record.pick_score === 'number' ? record.pick_score : null,
+    pickReasons: record.pick_reasons ?? [],
     raw: record,
   }
 }
@@ -170,6 +165,7 @@ export function normalizeRegimeResponse(
     details: response.details ?? {},
     timestamp: asString(response.timestamp),
     stale: Boolean(response.stale),
+    ...(response.error ? { error: response.error } : {}),
   }
 }
 
@@ -270,18 +266,12 @@ export const api = {
     return fetchJson<{ trust_score: number; grade: string; passed: boolean }>('/research/trust-score')
   },
 
-  triggerRescan: async (): Promise<{ status: string; message: string }> => {
-    const apiKey = import.meta.env.VITE_SOVEREIGN_API_KEY?.trim()
-    const headers: Record<string, string> = apiKey ? { [API_KEY_HEADER]: apiKey } : {}
-    const requestInit = {
-      method: 'POST',
-      headers,
-    }
-    const response = await fetch(`${BASE_URL}/api/rescan-universe`, requestInit)
-    if (!response.ok) {
-      throw new ApiError(`Failed to trigger rescan`, response.status)
-    }
-    return response.json()
+  triggerRescan: async (): Promise<ScanSubmission> => {
+    return fetchJson<ScanSubmission>('/api/rescan-universe', 15000, 'POST')
+  },
+
+  getScanStatus: async (taskId: string): Promise<ScanJob> => {
+    return fetchJson<ScanJob>(`/api/scan/${encodeURIComponent(taskId)}`)
   },
 
 

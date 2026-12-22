@@ -127,7 +127,7 @@ class YFinanceProvider(DataProvider):
             "CFO_PAT_Ratio": _cfo_pat_ratio(info.get("operatingCashflow"), info.get("netIncomeToCommon")),
             "F_Score": info.get("piotroskiScore"),
             "Sector": info.get("sector"),
-            "pledge_percent": 0,
+            "pledge_percent": None,
             "info": info,
             "financials": fin,
             "balance_sheet": bs,

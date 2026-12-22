@@ -2,6 +2,7 @@ import os
 import sqlite3
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 # Add root to sys.path
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,9 +20,9 @@ from modules.thesis_monitor import check_thesis, record_buy_thesis  # noqa: E402
 class TestNewFeatures(unittest.TestCase):
     def setUp(self):
         # Set up a temporary test database
-        self.test_db = "test_stocks.db"
-        if os.path.exists(self.test_db):
-            os.remove(self.test_db)
+        temp = TemporaryDirectory(prefix="new-features-test-")
+        self.addCleanup(temp.cleanup)
+        self.test_db = str(Path(temp.name) / "test_stocks.db")
 
         # Patch the DB_NAME in the modules to use the test database
         self.patcher1 = patch("modules.thesis_monitor.DB_PATH", self.test_db)
@@ -64,8 +65,6 @@ class TestNewFeatures(unittest.TestCase):
     def tearDown(self):
         self.patcher1.stop()
         self.patcher2.stop()
-        if os.path.exists(self.test_db):
-            os.remove(self.test_db)
 
     def test_feature_a_thesis_recording_and_check(self):
         """Test recording a thesis and then checking it for breaks."""

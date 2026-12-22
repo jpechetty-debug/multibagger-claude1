@@ -43,9 +43,18 @@ WEB_UI_DIR = PROJECT_ROOT / "web-ui"
 
 @asynccontextmanager
 async def lifespan(app):
-    bg_task = None
     from db.repository import init_db
+    from worker.task_bus import local_worker
+
     init_db()
+    async with local_worker():
+        async with _runtime_lifespan(app):
+            yield
+
+
+@asynccontextmanager
+async def _runtime_lifespan(app):
+    bg_task = None
 
     if runtime_settings.embed_price_updater_in_web:
         runtime_logger.info(
@@ -68,7 +77,12 @@ async def lifespan(app):
         try:
             yield
         finally:
-            pass
+            if bg_task is not None:
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
         return
 
     # ── ML model cold-start bootstrap ─────────────────────────────────────────

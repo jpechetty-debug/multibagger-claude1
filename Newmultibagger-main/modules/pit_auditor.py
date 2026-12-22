@@ -11,14 +11,18 @@ class PITViolationError(Exception):
 
 
 import hashlib  # noqa: E402
+import math  # noqa: E402
 import os  # noqa: E402
+from contextlib import closing  # noqa: E402
 from dataclasses import dataclass, field  # noqa: E402
+from datetime import datetime  # noqa: E402
 from typing import Any  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
 
 import pandas as pd  # noqa: E402
 
 from core.observability.logger import get_logger  # noqa: E402
-from db.date_utils import normalize_date  # noqa: E402
+from db.date_utils import strict_normalize_date  # noqa: E402
 from modules.db_utils import get_db_connection  # noqa: E402
 
 _log = get_logger(__name__)
@@ -79,7 +83,7 @@ class PITDataStore:
         return get_db_connection(self.db_name)
 
     def _init_db(self):
-        with self._get_conn() as conn:
+        with closing(self._get_conn()) as conn, conn:
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS pit_data (
@@ -105,22 +109,34 @@ class PITDataStore:
         source: str,
     ):
         """Inserts a tightly controlled PIT record using an auto-computed checksum."""
-        report_date = normalize_date(report_date, default="") or ""
-        as_of_date = normalize_date(as_of_date, default="") or ""
-        row_s = pd.Series([symbol, metric_name, value, report_date, as_of_date, source])
-        chksum = checksum(row_s)
+        self.insert_records([(symbol, metric_name, value, report_date, as_of_date, source)])
 
-        with self._get_conn() as conn:
-            cursor = conn.cursor()
-            cursor.execute(
+    def insert_records(self, records):
+        """Validate complete batches and upsert them in one transaction."""
+        values = []
+        today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+        for symbol, metric_name, value, report_date, as_of_date, source in records:
+            report_date = strict_normalize_date(report_date) if report_date else ""
+            as_of_date = strict_normalize_date(as_of_date)
+            if as_of_date > today:
+                raise PITViolationError(f"{symbol}: as-of date is in the future")
+            if report_date and report_date > as_of_date:
+                raise PITViolationError(f"{symbol}: report date is after as-of date")
+            value = float(value)
+            if not math.isfinite(value):
+                raise ValueError(f"{symbol}: non-finite {metric_name}")
+            row = (symbol, metric_name, value, report_date, as_of_date, source)
+            values.append((*row, checksum(pd.Series(row))))
+
+        with closing(self._get_conn()) as conn, conn:
+            conn.executemany(
                 """
                 INSERT OR REPLACE INTO pit_data
                 (symbol, metric_name, value, report_date, as_of_date, source, checksum)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-                (symbol, metric_name, value, report_date, as_of_date, source, chksum),
+                values,
             )
-            conn.commit()
 
     def close(self):
         pass  # Connections are managed via context manager in get_conn

@@ -89,3 +89,26 @@ def test_get_history_empty_when_window_not_covered(cache):
     for d in cache:
         _day(d, [("TCS", "EQ", 1, 1, 1, 1.0, 1.0, 1)])
     assert bh.get_history("TCS.NS", period="1y").empty  # only ~1 month cached
+
+
+def test_fresh_market_cache_does_not_verify_a_stock_missing_recent_sessions(cache):
+    for d in cache:
+        rows = [("OTHER", "EQ", 10, 11, 9, 10, 10, 100)]
+        if d != cache[-2]:
+            rows.append(("TCS", "EQ", 10, 11, 9, 10, 10, 100))
+        _day(d, rows)
+    assert bh.get_history("OTHER.NS", period="1mo").shape[0] == len(cache)
+    assert bh.get_history("TCS.NS", period="1mo").empty
+
+
+def test_new_listing_can_use_complete_history_since_listing(cache, monkeypatch):
+    listed = cache[8]
+    monkeypatch.setattr(bh, "_listing_dates", lambda: {"IPO": pd.Timestamp(listed)})
+    for d in cache:
+        rows = [("OTHER", "EQ", 10, 11, 9, 10, 10, 100)]
+        if d >= listed:
+            rows.append(("IPO", "EQ", 10, 11, 9, 10, 10, 100))
+        _day(d, rows)
+    result = bh.get_history("IPO.NS", period="1y")
+    assert len(result) == len(cache) - 8
+    assert result.index[0].date() == listed

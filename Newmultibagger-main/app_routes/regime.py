@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -10,7 +10,6 @@ import config
 import modules.data_service as market_data_module
 from core.observability.logger import get_logger
 from modules.cache import (
-    REGIME_CACHE_TTL_SECONDS,
     _cache_invalidate,
     _cache_set,
     regime_cache,
@@ -82,7 +81,10 @@ def _build_payload(
 ) -> RegimeStatusResponse:
     regime_data = regime_data or {}
     details = dict(regime_data.get("details") or {})
-    detected_regime = _normalize_regime(regime_data.get("regime"))
+    detected_regime = (
+        _normalize_regime(details.get("detected_regime") or regime_data.get("regime"))
+        if regime_data.get("regime") else "UNKNOWN"
+    )
     regime = forced_regime or detected_regime
 
     votes = regime_data.get("votes")
@@ -107,7 +109,7 @@ def _build_payload(
         votes=votes,
         is_forced=forced_regime is not None,
         details=details,
-        timestamp=datetime.now().isoformat(),
+        timestamp=regime_data.get("timestamp") if stale else datetime.now(UTC).isoformat(),
         stale=stale,
         error=error,
     )
@@ -132,6 +134,8 @@ async def get_regime_status():
                 _run_blocking(provider.get_market_regime),
                 timeout=_REGIME_IO_TIMEOUT_SECONDS,
             )
+            if not isinstance(regime_data, dict) or not regime_data.get("regime") or regime_data["regime"] == "UNKNOWN":
+                raise RuntimeError("Market regime data unavailable")
             payload = _build_payload(
                 regime_data,
                 forced_regime=forced_regime,
@@ -142,20 +146,21 @@ async def get_regime_status():
         except Exception as exc:
             runtime_logger.warning("Regime status fallback engaged", error=str(exc))
 
-            cached_payload = regime_cache.get_payload()
+            cached_payload = regime_cache.get_payload(allow_expired=True)
+            error = str(exc) or type(exc).__name__
             if isinstance(cached_payload, dict):
                 return _build_payload(
                     dict(cached_payload),
                     forced_regime=forced_regime,
                     stale=True,
-                    error=str(exc),
+                    error=error,
                 )
 
             return _build_payload(
                 {},
                 forced_regime=forced_regime,
                 stale=True,
-                error=str(exc),
+                error=error,
             )
 
 

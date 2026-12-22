@@ -79,13 +79,33 @@ class StockDataPayload(BaseModel):
     Promoter_Holding_pct: float | None = Field(alias="Promoter_Holding%", default=None)
     Inst_Holding_pct: float | None = Field(alias="Inst_Holding%", default=None)
     Pledge_Pct: float | None = None
+    Pledge_Report_Date: str | None = None
+    Pledge_Published_Date: str | None = None
+    Pledge_Source: str | None = None
 
     # Fetch Validity fields
     History_Bars_1Y: int | None = None
+    Avg_Volume_10D: float | None = None
     Price_Age_Days: int | None = None
     Last_Price_Date: str | None = None
+    Price_History_Source: str | None = None
     Quarter_End: str | None = None
     As_Of_Date: str | None = None
+    Quarterly_As_Of_Date: str | None = None
+    Quarterly_Source: str | None = None
+    Quarterly_Date_Estimated: bool | None = None
+    Qtr_Sales_YoY: float | None = Field(alias="Qtr_Sales_YoY%", default=None)
+    Qtr_Sales_YoY_Prev: float | None = Field(alias="Qtr_Sales_YoY_Prev%", default=None)
+    Qtr_PAT_YoY_Prev: float | None = Field(alias="Qtr_PAT_YoY_Prev%", default=None)
+    Qtr_PAT_Cr: float | None = None
+    Qtr_PAT_Year_Ago_Cr: float | None = None
+    Qtr_NPM: float | None = Field(alias="Qtr_NPM%", default=None)
+    Qtr_NPM_Year_Ago: float | None = Field(alias="Qtr_NPM_Year_Ago%", default=None)
+    Qtr_OPM: float | None = Field(alias="Qtr_OPM%", default=None)
+    Qtr_OPM_Year_Ago: float | None = Field(alias="Qtr_OPM_Year_Ago%", default=None)
+    Earnings_Velocity_YoY: float | None = Field(alias="Earnings_Velocity_YoY%", default=None)
+    Earnings_Velocity_QoQ: float | None = Field(alias="Earnings_Velocity_QoQ%", default=None)
+    Margin_Expansion_Slope: float | None = None
 
     # Sprint 1: Compounding Lens fields
     Revenue_CAGR_3Y: float | None = None

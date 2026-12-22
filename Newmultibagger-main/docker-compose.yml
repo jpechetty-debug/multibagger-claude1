@@ -1,5 +1,5 @@
 # Sovereign AI Trading Engine v4.0 — Sovereign Terminal Docker Compose
-# Local-first execution (SQLite + DuckDB). No PostgreSQL/Redis/Celery.
+# Local-first execution (SQLite + DuckDB) with the asyncio task bus by default.
 
 version: "3.9"
 
@@ -12,13 +12,18 @@ services:
     container_name: sovereign_app
     environment:
       OLLAMA_URL: http://host.docker.internal:11434/api/generate
+      TASK_BUS_MODE: ${TASK_BUS_MODE:-asyncio}
+      REDIS_URL: ${REDIS_URL:-redis://localhost:6379/0}
+      TASK_JOBS_DB: /app/runtime/jobs/worker_jobs.db
     ports:
       - "9005:9005"
     volumes:
       - modeldata:/app/runtime/models
+      - jobdata:/app/runtime/jobs
     command: >
       python main.py
 
 volumes:
   # Shared model artifact store — survives container restarts and image rebuilds.
   modeldata:
+  jobdata:

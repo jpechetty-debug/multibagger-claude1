@@ -359,9 +359,41 @@ class TestScreenerParser:
 
     def test_quarterly_yoy_growth_compares_same_quarter_last_year(self):
         r = self._parse()
-        # Sep 2024=135 vs Sep 2023=125; previous column Sep 2023=125 vs Sep 2022=100.
+        # Sep 2024=135 vs Sep 2023=125; the previous calendar quarter is absent.
         assert r["Qtr_Sales_YoY%"] == pytest.approx(8.0)
-        assert r["Qtr_Sales_YoY_Prev%"] == pytest.approx(25.0)
+        assert "Qtr_Sales_YoY_Prev%" not in r
+
+    def test_quarterly_acceleration_and_margins_use_actual_reported_periods(self):
+        html = """<section id="quarters"><table><thead><tr><th></th>
+        <th>Jun 2025</th><th>Sep 2025</th><th>Dec 2025</th><th>Mar 2026</th>
+        <th>Jun 2026</th><th>Sep 2026</th><th>TTM</th></tr></thead><tbody>
+        <tr><td>Sales+</td><td>100</td><td>100</td><td>110</td><td>115</td><td>120</td><td>130</td><td>999</td></tr>
+        <tr><td>Operating Profit</td><td>20</td><td>20</td><td>22</td><td>25</td><td>28</td><td>33.8</td><td>999</td></tr>
+        <tr><td>Net Profit+</td><td>10</td><td>10</td><td>11</td><td>11</td><td>12</td><td>15</td><td>999</td></tr>
+        <tr><td>Result Date</td><td></td><td></td><td></td><td></td><td>30 Jul 2026</td><td></td><td></td></tr>
+        </tbody></table></section>"""
+        row = ScreenerParser(html, "GROW.NS").parse()
+        assert row["Quarter_End"] == "2026-09-30"
+        assert row["Quarterly_As_Of_Date"] == "2026-11-14"
+        assert row["Quarterly_Date_Estimated"] is True
+        assert row["Qtr_Sales_YoY%"] == 30
+        assert row["Qtr_Sales_YoY_Prev%"] == 20
+        assert row["Qtr_PAT_YoY%"] == 50
+        assert row["Qtr_PAT_YoY_Prev%"] == 20
+        assert row["Qtr_OPM%"] == 26
+        assert row["Qtr_OPM_Year_Ago%"] == 20
+        assert row["Margin_Expansion_Slope"] > 0
+        standalone = html.replace("2025</th>", "2025 (S)</th>").replace("2026</th>", "2026 (S)</th>")
+        assert ScreenerParser(standalone, "GROW.NS").parse()["Qtr_PAT_YoY%"] == 50
+        assert ScreenerParser(standalone, "GROW.NS").parse()["Quarterly_Source"] == "screener_in_standalone"
+        mixed = standalone.replace("Sep 2025 (S)", "Sep 2025 (C)")
+        mismatch = ScreenerParser(mixed, "GROW.NS").parse()
+        assert "Qtr_PAT_YoY%" not in mismatch
+        assert "Qtr_OPM_Year_Ago%" not in mismatch
+        turnaround = html.replace("<td>10</td><td>10</td>", "<td>10</td><td>-10</td>")
+        row = ScreenerParser(turnaround, "GROW.NS").parse()
+        assert row["Qtr_PAT_Year_Ago_Cr"] == -10
+        assert "Qtr_PAT_YoY%" not in row
 
     def test_earnings_inflection_from_quarters(self):
         from modules.fundamentals import check_earnings_inflection
@@ -370,6 +402,8 @@ class TestScreenerParser:
         assert check_earnings_inflection(strong) == {"score": 5, "status": True}
         loss = {**strong, "Qtr_NPM%": -5, "Qtr_NPM_Year_Ago%": -8}
         assert check_earnings_inflection(loss)["status"] is False
+        declining = {**strong, "Qtr_PAT_YoY%": -5}
+        assert check_earnings_inflection(declining)["status"] is False
 
     def test_live_ranges_table_layout(self):
         # Live Screener.in renders each CAGR as its own small "ranges-table".

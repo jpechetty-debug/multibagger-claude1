@@ -27,25 +27,26 @@ class MemoryCacheProxy:
     """
     A proxy object that mimics a dictionary for in-memory caching.
     """
-    def __init__(self, key: str, ttl: int):
+    def __init__(self, key: str, ttl: int, *, retain_expired: bool = False):
         self.key = key
         self.ttl = ttl
+        self.retain_expired = retain_expired
 
     def __getitem__(self, item):
         data = _memory_store.get(self.key)
         if isinstance(data, dict):
             if time.time() - data.get("timestamp", 0) <= self.ttl:
                 return data.get("payload", {}).get(item)
-            else:
+            elif not self.retain_expired:
                 self.invalidate()
         return None
 
-    def get_payload(self):
+    def get_payload(self, *, allow_expired: bool = False):
         data = _memory_store.get(self.key)
         if isinstance(data, dict):
-            if time.time() - data.get("timestamp", 0) <= self.ttl:
+            if time.time() - data.get("timestamp", 0) <= self.ttl or (allow_expired and self.retain_expired):
                 return data.get("payload")
-            else:
+            elif not self.retain_expired:
                 self.invalidate()
         return None
 
@@ -68,7 +69,7 @@ class MemoryCacheProxy:
         return (time.time() - ts) < ttl
 
 # Distributed cache proxies (now just local in-memory)
-regime_cache = MemoryCacheProxy("regime_status", REGIME_CACHE_TTL_SECONDS)
+regime_cache = MemoryCacheProxy("regime_status", REGIME_CACHE_TTL_SECONDS, retain_expired=True)
 movers_cache = MemoryCacheProxy("market_movers", MOVERS_CACHE_TTL_SECONDS)
 cache_audit = MemoryCacheProxy("cache_audit", CACHE_AUDIT_TTL)
 

@@ -38,7 +38,12 @@ def split_holdout(
     """
     dates = pd.to_datetime(df[date_col], errors="coerce")
     mask  = dates.between(start, end)
-    return df[~mask].copy(), df[mask].copy()
+    if "label_end_date" in df:
+        label_end = pd.to_datetime(df["label_end_date"], errors="coerce")
+        valid = dates.notna() & label_end.gt(dates)
+        overlaps = dates.le(end) & label_end.ge(start)
+        return df[valid & ~overlaps].copy(), df[valid & mask & label_end.le(end)].copy()
+    return df[~mask & dates.notna()].copy(), df[mask].copy()
 
 
 # ---------------------------------------------------------------------------

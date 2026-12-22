@@ -47,6 +47,16 @@ def test_split_holdout_empty_when_no_data_in_range():
     assert len(train) == len(df)
 
 
+def test_split_holdout_purges_labels_that_cross_locked_boundary():
+    data = pd.DataFrame({
+        "as_of_date": ["2017-09-01", "2017-12-01", "2018-01-01", "2020-12-01", "2021-01-01"],
+        "label_end_date": ["2017-12-05", "2018-03-05", "2018-04-05", "2021-03-05", "2021-04-05"],
+    })
+    train, holdout = split_holdout(data)
+    assert train.index.tolist() == [0, 4]
+    assert holdout.index.tolist() == [2]
+
+
 class _DummyModel:
     def predict(self, X):
         return np.ones(len(X)) * 0.01

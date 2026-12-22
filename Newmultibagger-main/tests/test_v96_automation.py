@@ -4,7 +4,7 @@ import sqlite3
 import sys
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # Add root to sys.path
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +28,7 @@ def mock_signals_log(tmp_path, monkeypatch):
     with open(log_file, "w") as f:
         json.dump([], f)
     monkeypatch.setattr(sovereign_cli, "SIGNALS_LOG", str(log_file))
+    monkeypatch.setattr("modules.dependencies.manager.broadcast", AsyncMock())
     return log_file
 
 
@@ -118,11 +119,9 @@ async def test_concentration_cap_logic(mock_signals_log, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_db_dups_forensic():
+async def test_db_dups_forensic(tmp_path):
     """Verify cmd_db_dups correctly identifies duplicate records."""
-    test_db = "temp_tests.db"
-    if os.path.exists(test_db):
-        os.remove(test_db)
+    test_db = str(tmp_path / "duplicates.db")
 
     conn = sqlite3.connect(test_db)
     conn.execute("CREATE TABLE multibaggers (symbol TEXT, count INTEGER)")
