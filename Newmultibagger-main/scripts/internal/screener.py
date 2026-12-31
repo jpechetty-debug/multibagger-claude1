@@ -42,6 +42,7 @@ from modules.sector_mapping import get_refined_sector
 from modules.technicals import (
     calculate_atr,
     calculate_bollinger_bands,
+    calculate_entry_features,
     calculate_macd,
     calculate_momentum_features,
     calculate_rsi,
@@ -847,6 +848,14 @@ def _calculate_technical_snapshot(ticker_symbol, hist, data_source):
         price_age_days = None
         last_price_date_iso = None
 
+    if history_bars < 14:
+        # ATR needs 14 actual sessions. A short quote series cannot support sizing.
+        return {"error": {
+            "Symbol": ticker_symbol, "_fetch_error": "insufficient_price_history",
+            "Data_Source": data_source, "History_Bars_1Y": history_bars,
+            "Last_Price_Date": last_price_date_iso, "Price_Age_Days": price_age_days,
+        }}
+
     current_price = hist["Close"].iloc[-1]
     if not _is_finite_number(current_price) or float(current_price) <= 0:
         return {"error": {
@@ -873,6 +882,7 @@ def _calculate_technical_snapshot(ticker_symbol, hist, data_source):
     dma_50 = hist["Close"].tail(50).mean() if len(hist) >= 50 else hist["Close"].mean()
     rsi_current = calculate_rsi(hist["Close"]).iloc[-1]
     mom_features = calculate_momentum_features(hist)
+    entry_features = calculate_entry_features(hist)
     macd, signal, _ = calculate_macd(hist["Close"])
     macd_bullish = macd.iloc[-1] > signal.iloc[-1]
     calculate_bollinger_bands(hist["Close"])
@@ -896,6 +906,7 @@ def _calculate_technical_snapshot(ticker_symbol, hist, data_source):
         "dma_50": dma_50,
         "rsi_current": rsi_current,
         "mom_features": mom_features,
+        "entry_features": entry_features,
         "macd_bullish": macd_bullish,
         "atr_current": atr_current,
         "stop_loss": stop_loss,
@@ -1330,6 +1341,7 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
             "Market_Cap_Cr": round(market_cap_crore, 2),
             "200_DMA": dma_200,
             "50_DMA": dma_50,
+            **technicals["entry_features"],
             "RSI": round(rsi_current, 2),
             # roe / sales_growth start at 0 and stay 0 only when every source was missing.
             "Sales_Growth_TTM%": round(sales_growth * 100, 2) if sales_growth else None,
@@ -1410,7 +1422,9 @@ async def get_stock_data(ticker_symbol, dm=None, include_quarterly=True):
             ),
         }
 
-        return _finalize_stock_payload(ticker_symbol, final_data, raw, m_est)
+        finalized = _finalize_stock_payload(ticker_symbol, final_data, raw, m_est)
+        finalized.update(technicals["entry_features"])
+        return finalized
 
     except Exception as e:
         return {
@@ -1486,6 +1500,8 @@ def calculate_risk_params(price, atr, capital=100000, risk_per_trade=0.01):
     Calculates Stop Loss and Position Size.
     Risk = 2 * ATR
     """
+    if not _is_finite_number(price) or not _is_finite_number(atr):
+        return None, 0
     stop_loss = price - (2 * atr)
     risk_per_share = price - stop_loss
 

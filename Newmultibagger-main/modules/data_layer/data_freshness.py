@@ -285,6 +285,8 @@ def assess_stock_freshness(record: dict, *, reference_date: date | None = None,
     if not complete:
         return StockFreshness(status, normalized, age, False, "Score or price missing or invalid", False)
     blocked = should_block_buy_label(age)
+    if not blocked and record.get("price_history_source") == "nse_bhavcopy_sparse":
+        return StockFreshness(status, normalized, age, False, "Incomplete NSE trading sessions", True)
     reason = f"Source data is {age} days old" if blocked else f"Source data within {BUY_BLOCK_AGE_DAYS}-day BUY window"
     return StockFreshness(status, normalized, age, not blocked, reason, True)
 
@@ -333,8 +335,12 @@ def _read_active_records(conn, symbols: list[str]) -> dict[str, dict]:
     records = {}
     columns = {row[1] for row in conn.execute("PRAGMA table_info(multibaggers)")}
     quality_flags = "data_quality_flags" if "data_quality_flags" in columns else "NULL AS data_quality_flags"
+    quote_date = "last_price_date" if "last_price_date" in columns else "NULL AS last_price_date"
+    report = "quarter_end" if "quarter_end" in columns else "NULL AS quarter_end"
+    history = "price_history_source" if "price_history_source" in columns else "NULL AS price_history_source"
+    momentum = ", ".join(name if name in columns else f"NULL AS {name}" for name in ("ret_3m", "ret_6m"))
     for row in conn.execute(
-        f"SELECT symbol, score, price, as_of_date, updated_at, {quality_flags} "
+        f"SELECT symbol, score, price, as_of_date, updated_at, {quality_flags}, {quote_date}, {report}, {history}, {momentum} "
         "FROM multibaggers ORDER BY updated_at DESC, symbol"
     ):
         record = dict(row)
@@ -342,6 +348,65 @@ def _read_active_records(conn, symbols: list[str]) -> dict[str, dict]:
         if symbol in active and (symbol not in records or record["symbol"] == symbol):
             records[symbol] = record
     return records
+
+
+def _momentum_refresh(records: list[dict], today: date) -> list[str]:
+    """Prioritize lagging quotes on existing leaders using the scanner's session windows."""
+    from modules.adapters.bhavcopy_history import market_returns
+    from modules.pick_selection import MIN_RETURN_3M, MIN_RETURN_6M, MIN_SCREEN_SCORE, number
+
+    pool = [row for row in records if row["symbol"].endswith(".NS") and float(row["score"]) >= MIN_SCREEN_SCORE]
+    if not pool:
+        return []
+    try:
+        session, market = market_returns(today)
+        if session is None or not 0 <= (today - session).days <= 7:
+            return []
+        leaders = market.loc[(market.r3 >= MIN_RETURN_3M) & (market.r6 >= MIN_RETURN_6M)]
+    except (OSError, KeyError, ValueError, TypeError) as exc:
+        _log.warning("shortlist.market_unavailable", error=str(exc))
+        return []
+    pending = []
+    for row in pool:
+        symbol = row["symbol"]
+        # Also revisit former leaders after reversals so yesterday's WATCH
+        # cannot stay on the shortlist simply because the stock lost momentum.
+        previously_strong = ((number(row, "ret_3m") or 0) >= MIN_RETURN_3M
+                             and (number(row, "ret_6m") or 0) >= MIN_RETURN_6M)
+        if symbol[:-3] not in market.index or (symbol[:-3] not in leaders.index and not previously_strong):
+            continue
+        previous = str(row.get("last_price_date") or "")[:10]
+        if previous < session.isoformat():
+            pending.append((not previous, -float(row["score"]), symbol))
+    return [symbol for _, _, symbol in sorted(pending)]
+
+
+def refresh_candidates() -> list[str]:
+    """Interleave filing repairs with newer NSE quotes for momentum candidates."""
+    symbols = active_scan_symbols()
+    with closing(_get_stocks_connection()) as conn:
+        records = _read_active_records(conn, symbols)
+    today = _market_today()
+    groups = [[], [], [], []]
+    fresh = []
+    for symbol in symbols:
+        if symbol not in records:
+            groups[2].append(symbol)
+            continue
+        evidence = assess_stock_freshness(records[symbol], reference_date=today)
+        if not evidence.complete:
+            groups[1].append(symbol)
+        elif evidence.status == FreshnessStatus.EXPIRED:
+            groups[0].append(symbol)
+        elif evidence.status == FreshnessStatus.STALE:
+            groups[3].append(symbol)
+        elif evidence.buy_eligible:
+            fresh.append({**records[symbol], "symbol": symbol})
+    groups.append(_momentum_refresh(fresh, today))
+    # Interleave categories so one unavailable source cannot starve the others.
+    from itertools import zip_longest
+
+    return [symbol for batch in zip_longest(*groups) for symbol in batch if symbol]
 
 
 def _summarize_universe(symbols: list[str], assessments: dict[str, StockFreshness]) -> UniverseQuality:
@@ -435,6 +500,13 @@ def _get_scheduled_refresh_status(conn) -> dict[str, Any]:
     except Exception as exc:
         _log.warning("Scan capture time unavailable", error=str(exc))
         summary["status"] = "unavailable"
+
+    try:
+        from worker.auto_refresh import dashboard_status
+
+        summary["automatic"] = dashboard_status()
+    except Exception as exc:
+        _log.warning("Automatic refresh status unavailable", error=str(exc))
 
     # The scan may have failed after updating some, all, or none of the rows.
     # Use the job registry to distinguish that outcome from capture age.

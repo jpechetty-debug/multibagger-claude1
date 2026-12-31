@@ -99,6 +99,14 @@ SCREENER_FLOAT_FIELDS = (
     "low_52w",
     "pledge_pct",
     "avg_volume_10d",
+    "sma_20",
+    "sma_50",
+    "sma_200",
+    "sma_50_change_20d",
+    "prior_high_20d",
+    "prior_low_5d",
+    "volume_ratio_20d",
+    "previous_close",
     "earnings_velocity_qoq",
     "earnings_velocity_yoy",
     "quarterly_sales_yoy",
@@ -377,6 +385,14 @@ class ScreenerRow(BaseModel):
     price_history_source: str | None = Field(default=None, validation_alias=_validation_alias("Price_History_Source", "price_history_source"))
     avg_volume_10d: float | None = Field(default=None, validation_alias=_validation_alias("Avg_Volume_10D", "avg_volume_10d"))
     history_bars_1y: int | None = Field(default=None, validation_alias=_validation_alias("History_Bars_1Y", "history_bars_1y"))
+    sma_20: float | None = Field(default=None, validation_alias=_validation_alias("SMA_20", "sma_20"))
+    sma_50: float | None = Field(default=None, validation_alias=_validation_alias("SMA_50", "sma_50"))
+    sma_200: float | None = Field(default=None, validation_alias=_validation_alias("SMA_200", "sma_200"))
+    sma_50_change_20d: float | None = Field(default=None, validation_alias=_validation_alias("SMA_50_Change_20D%", "sma_50_change_20d"))
+    prior_high_20d: float | None = Field(default=None, validation_alias=_validation_alias("Prior_High_20D", "prior_high_20d"))
+    prior_low_5d: float | None = Field(default=None, validation_alias=_validation_alias("Prior_Low_5D", "prior_low_5d"))
+    volume_ratio_20d: float | None = Field(default=None, validation_alias=_validation_alias("Volume_Ratio_20D", "volume_ratio_20d"))
+    previous_close: float | None = Field(default=None, validation_alias=_validation_alias("Previous_Close", "previous_close"))
     quarter_end: str | None = Field(default=None, validation_alias=_validation_alias("Quarter_End", "quarter_end"))
     quarterly_as_of_date: str | None = Field(default=None, validation_alias=_validation_alias("Quarterly_As_Of_Date", "quarterly_as_of_date"))
     quarterly_source: str | None = Field(default=None, validation_alias=_validation_alias("Quarterly_Source", "quarterly_source"))
@@ -628,6 +644,7 @@ class DataManager:
         self.yfinance_timeout_seconds = 10
         self.history_timeout_seconds = 6
 
+        self.force_fundamental_refresh = False
         self.providers = self._build_fundamental_provider_chain()
 
         self.cache = PersistentCache()
@@ -825,7 +842,7 @@ class DataManager:
         """
         async with self.semaphore:
             cache_key = f"fund_{symbol}"
-            cached = self.cache.get(cache_key)
+            cached = None if self.force_fundamental_refresh else self.cache.get(cache_key)
             if cached and (cached.get("source") != "screener_in" or cached.get("_quarterly_schema_version") == QUARTERLY_SCHEMA_VERSION):
                 cached["data_freshness"] = "live (cached within TTL)"
                 return cast(dict[str, Any], cached)
@@ -950,6 +967,10 @@ class DataManager:
 
         loop = asyncio.get_running_loop()
         try:
+            if self.force_fundamental_refresh and period == "1y":
+                from functools import partial
+
+                bhavcopy_history = partial(bhavcopy_history, observed_only=True)
             df = await loop.run_in_executor(self.executor, bhavcopy_history, symbol, period)
         except Exception as exc:
             logger.warning(f"bhavcopy history failed for {symbol}: {exc}")
@@ -959,7 +980,9 @@ class DataManager:
 
         async with self.semaphore:
             await asyncio.sleep(1.0)  # Rate limit yfinance requests to avoid 429
-            ticker = yf.Ticker(symbol)
+            from modules.symbol_utils import BSE_QUOTE_SYMBOLS
+
+            ticker = yf.Ticker(BSE_QUOTE_SYMBOLS.get(symbol, symbol))
             df = pd.DataFrame()
             for attempt in range(2):
                 try:

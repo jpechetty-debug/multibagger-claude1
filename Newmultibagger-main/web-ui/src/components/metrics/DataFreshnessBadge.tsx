@@ -67,6 +67,8 @@ export function DataFreshnessBadge() {
 
   const config = STATUS_CONFIG[unavailable ? 'UNKNOWN' : data?.status ?? 'UNKNOWN']
   const Icon = config.icon
+  const automatic = data?.scheduled_refresh.automatic
+  const inProgress = ['queued', 'running', 'finalizing'].includes(automatic?.status ?? '')
 
   return (
     <div
@@ -97,7 +99,7 @@ export function DataFreshnessBadge() {
             initial={{ opacity: 0, y: 10, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 10, scale: 0.95 }}
-            className="absolute top-full mt-3 right-0 z-50 w-80 rounded-2xl border border-white/10 bg-brand-card/95 backdrop-blur-xl p-5 shadow-[0_20px_50px_rgba(0,0,0,0.5)] overflow-hidden"
+            className="absolute top-full mt-3 right-0 z-50 w-80 max-w-[calc(100vw-1.5rem)] rounded-2xl border border-white/10 bg-brand-card/95 backdrop-blur-xl p-5 shadow-[0_20px_50px_rgba(0,0,0,0.5)] max-h-[75vh] overflow-y-auto"
           >
             {/* Background Decorative Element */}
             <div className="absolute top-0 right-0 w-32 h-32 bg-brand-accent/5 blur-3xl -z-10" />
@@ -146,14 +148,34 @@ export function DataFreshnessBadge() {
               </div>
 
               <div className="flex justify-between items-center pt-2">
-                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Latest Scan</span>
+                <span className="text-[10px] text-brand-text-dim uppercase font-bold tracking-wider">Latest update</span>
                 <span className={`text-[10px] font-black uppercase px-2 py-0.5 rounded ${data.scheduled_refresh.status === 'recent' ? 'bg-brand-accent/10 text-brand-accent' : 'bg-brand-rose/10 text-brand-rose'}`}>
                   {data.scheduled_refresh.status}
                 </span>
               </div>
+              {automatic && (
+                <div className="space-y-1 border-b border-white/10 pb-2 text-[10px] text-brand-text-dim">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold uppercase tracking-wide">Auto refresh</span>
+                    <span className={automatic.enabled ? 'text-brand-accent' : 'text-brand-text-dim'}>
+                      {automatic.enabled ? `Every ${automatic.interval_minutes} min · Up to ${automatic.batch_size} stocks` : 'Off'}
+                    </span>
+                  </div>
+                  {automatic.status && <p>
+                    {inProgress
+                      ? `${automatic.status} · ${automatic.processed ?? 0}/${automatic.total ?? '—'} checked`
+                      : `Last batch ${automatic.status} · ${automatic.saved ?? 0} saved`}
+                    {' · '}{automatic.failed ?? 0} unresolved
+                  </p>}
+                  {automatic.started_at && <p>
+                    Last attempt {new Date(automatic.started_at).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' })} IST
+                  </p>}
+                  {automatic.enabled && <p>Unresolved stocks retry after 24 hours.</p>}
+                </div>
+              )}
               {data.scheduled_refresh.job_progress && (
                 <p className="text-[10px] text-brand-text-dim">
-                  {data.scheduled_refresh.job_progress.succeeded}/{data.scheduled_refresh.job_progress.total ?? '—'} successful
+                  Full scan · {data.scheduled_refresh.job_progress.succeeded}/{data.scheduled_refresh.job_progress.total ?? '—'} successful
                   {' · '}{data.scheduled_refresh.job_progress.failed} failed
                 </p>
               )}
@@ -175,8 +197,8 @@ export function DataFreshnessBadge() {
             )}
             {data.universe_counts.buy_eligible != null && (
               <p className="text-[10px] text-brand-text-dim">
-                {data.universe_counts.buy_eligible} BUY-eligible by fundamental freshness
-                {data.buy_block_age_days != null && ` (≤${data.buy_block_age_days} days)`}
+                {data.universe_counts.buy_eligible} pass the freshness and price history checks
+                {data.buy_block_age_days != null && ` (fundamentals ≤${data.buy_block_age_days} days)`}
               </p>
             )}
             {data.alert_message && (

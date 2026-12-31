@@ -53,7 +53,7 @@ def _dispatch_celery(fn, *args, _task_options=None, **kwargs):
     return str(result.id)
 
 
-async def dispatch(fn: Callable, *args, _task_options=None, _kind="task", _pass_job_id=False, **kwargs) -> str:
+async def dispatch(fn: Callable, *args, _task_options=None, _kind="task", _pass_job_id=False, _manual=False, **kwargs) -> str:
     """Reserve a job before publishing it; full scans share an active job."""
     mode = get_mode()
     if mode == "asyncio" and not _local_ready():
@@ -61,9 +61,13 @@ async def dispatch(fn: Callable, *args, _task_options=None, _kind="task", _pass_
     task_id = f"async-{uuid4().hex}" if mode == "asyncio" else uuid4().hex
     name = getattr(fn, "name", None) or fn.__name__
     task_id, created = await asyncio.to_thread(
-        jobs.create_job, task_id, name, mode, _kind, _worker_id if mode == "asyncio" else None,
+        jobs.create_job, task_id, name, mode, _kind, _worker_id if mode == "asyncio" else None, manual=_manual,
     )
     if not created:
+        if _kind == "scan":
+            active = await asyncio.to_thread(jobs.get_job, task_id)
+            if active and active["kind"] == "coverage":
+                raise WorkerUnavailable("An automatic coverage batch is active. Retry after it finishes.")
         return task_id
     if _pass_job_id:
         kwargs["job_id"] = task_id

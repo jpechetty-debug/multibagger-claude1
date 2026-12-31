@@ -129,10 +129,17 @@ async def _runtime_lifespan(app):
     # Webhook delivery retry worker
     from modules.webhook_dispatcher import start_retry_worker
     webhook_retry_task = asyncio.create_task(start_retry_worker())
+    from worker.auto_refresh import enabled, run_scheduler
+
+    refresh_task = asyncio.create_task(run_scheduler()) if enabled() else None
 
     try:
         yield
     finally:
+        if refresh_task is not None:
+            refresh_task.cancel()
+            await asyncio.gather(refresh_task, return_exceptions=True)
+
         # Tear down pub/sub
         pubsub_task.cancel()
         try:

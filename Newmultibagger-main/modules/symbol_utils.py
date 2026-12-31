@@ -8,6 +8,38 @@ canonical forms used by Yahoo Finance APIs and the runtime database.
 
 from __future__ import annotations
 
+# Verified exchange renames. Effective dates are the first sessions under
+# the new ticker. ISINs refer to the transition, before subsequent splits.
+# Mergers and changed ISINs require separate review.
+NSE_RENAMES = {
+    "SURANI": ("SINGLON", "2026-12-11"),  # NSE/CML/77794, INE01ZJ01015
+    "AKZOINDIA": ("JSWDULUX", "2026-04-15"),  # NSE/CML/73652, INE133A01011 at transition
+    "IBULHSGFIN": ("SAMMAANCAP", "2024-07-26"),  # NSE/CML/63024
+    "GUJGASLTD": ("GUJENERGY", "2026-07-01"),  # INE844O01030
+    "ICICIPRULI": ("ICICILIFE", "2026-10-23"),  # INE726G01019
+    "SILLYMONKS": ("CRESTO", "2026-09-10"),  # INE203Y01012
+    "VISASTEEL": ("VISACHROME", "2026-05-20"),  # INE286H01012
+    "MAHSCOOTER": ("BAJAJNIV", "2026-12-08"),  # INE288A01013
+    "HEG": ("HEGAM", "2026-09-22"),  # INE545A01024
+}
+
+
+# First suspended session under the merger scheme. Keep the original identifiers
+# in historical data because the surviving companies have separate histories.
+NSE_MERGER_SUSPENSIONS = {
+    "HDFC.NS": "2023-07-13",
+    "GSPL.NS": "2026-05-12",  # NSE/CML/74078
+    "CIGNITITEC.NS": "2026-05-15",  # NSE/CML/74196
+    "JBCHEPHARM.NS": "2026-07-17",  # NSE/CML/75178
+    "DRAGARWQ.NS": "2026-11-18",  # NSE/CML/77433
+}
+
+
+# Some BSE quotes are indexed by exchange security ID rather than scrip number.
+# Keep the configured identifier in snapshots and in the fundamentals request.
+BSE_QUOTE_SYMBOLS = {"506528.BO": "KELENRG.BO"}
+
+
 # Suffixes that map to a known exchange
 _EXCHANGE_SUFFIX_MAP = {
     ".NS": ".NS",
@@ -71,7 +103,21 @@ def normalize_symbol(symbol: str) -> str:
 
 def active_scan_symbols() -> list[str]:
     """Return the current scanner universe, in its configured order."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
     from ticker_list import STOCK_LIST
 
-    return list(dict.fromkeys(canonical_symbol(s) for s in STOCK_LIST if isinstance(s, str) and s.strip()))
-
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    symbols = []
+    for raw in STOCK_LIST:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        symbol = canonical_symbol(raw)
+        if symbol in NSE_MERGER_SUSPENSIONS and today >= NSE_MERGER_SUSPENSIONS[symbol]:
+            continue
+        rename = NSE_RENAMES.get(symbol.removesuffix(".NS")) if symbol.endswith(".NS") else None
+        if rename and today >= rename[1]:
+            symbol = rename[0] + ".NS"
+        symbols.append(symbol)
+    return list(dict.fromkeys(symbols))

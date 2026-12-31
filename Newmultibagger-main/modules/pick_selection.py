@@ -5,17 +5,21 @@ and must be evaluated out of sample before interpreting it as predictive.
 """
 
 from datetime import date, datetime
-from math import isfinite
+from math import isclose, isfinite
 from zoneinfo import ZoneInfo
 
 from db.date_utils import strict_normalize_date
 from modules.adapters.nse_pledge import verified_pledge
 from modules.data_layer.data_freshness import stock_signal_fields
+from modules.leadership import evaluate_leadership, universe_leadership
 from modules.liquidity import analyze_liquidity
 
 _BLOCKING_FLAGS = ("mock_history", "stale_data", "fraud", "governance", "auditor_resignation",
                    "pledge_rising", "promoter_selling", "red_flag")
 _SCREEN_METRICS = ("pe_ratio", "peg_ratio", "debt_equity", "roe", "sales_growth", "cfo_pat_ratio")
+MIN_SCREEN_SCORE = 65
+MIN_RETURN_3M = 0.05
+MIN_RETURN_6M = 0.10
 
 
 def number(record: dict, field: str) -> float | None:
@@ -49,8 +53,10 @@ def evaluate_quarterly_growth(record: dict, reference_date: date) -> tuple[dict,
         captured = date.fromisoformat(strict_normalize_date(capture_value)) if capture_value else reference_date
     except (ValueError, TypeError, OverflowError):
         return result, failures, ["Dated quarterly earnings evidence unavailable"]
+    # DuckDB's SQLite extension can expose INTEGER flags as text. Accept
+    # only the two documented encodings, without truth-testing strings.
     if (record.get("quarterly_source") not in {"screener_in", "screener_in_standalone", "screener_in_consolidated"}
-            or record.get("quarterly_date_estimated") not in (0, 1)
+            or record.get("quarterly_date_estimated") not in (0, 1, "0", "1")
             or not period <= available <= captured <= reference_date or (reference_date - period).days > 135):
         return result, failures, ["Quarterly earnings source or reporting period requires verification"]
 
@@ -112,7 +118,98 @@ def evaluate_quarterly_growth(record: dict, reference_date: date) -> tuple[dict,
     return result, failures, pending
 
 
-def evaluate_pick(record: dict, reference_date: date) -> dict:
+def evaluate_entry(record: dict) -> tuple[dict, list[str]]:
+    """Require an established trend and a confirmed, reasonably priced entry setup."""
+    result = {"entry_setup": "DATA_INCOMPLETE", "entry_score": None,
+              "entry_breakout_distance_pct": None, "entry_extension_20d_pct": None,
+              "entry_extension_50d_pct": None}
+    price, sma20, sma50, sma200, slope, high, low, volume, previous, rsi = (
+        number(record, field) for field in ("price", "sma_20", "sma_50", "sma_200", "sma_50_change_20d",
+                                            "prior_high_20d", "prior_low_5d", "volume_ratio_20d", "previous_close", "rsi")
+    )
+    if (any(value is None for value in (price, sma20, sma50, sma200, slope, high, low, volume, previous, rsi))
+            or min(price, sma20, sma50, sma200, high, low, previous) <= 0 or volume < 0
+            or not 0 <= rsi <= 100 or record.get("price_history_source") not in {"nse_bhavcopy", "yfinance"}):
+        return result, ["Complete 20/50/200-session moving averages, resistance and volume evidence required"]
+
+    extension20 = (price / sma20 - 1) * 100
+    extension50 = (price / sma50 - 1) * 100
+    breakout_distance = (price / high - 1) * 100
+    result.update(entry_extension_20d_pct=round(extension20, 2),
+                  entry_extension_50d_pct=round(extension50, 2),
+                  entry_breakout_distance_pct=round(breakout_distance, 2))
+    trend_checks = (price >= sma50, sma50 > sma200, sma20 >= sma50, slope > 0)
+    trend_ok = all(trend_checks)
+    momentum_ok = 50 <= rsi <= 75 and str(record.get("technical_signal") or "").lower() in {"bullish", "neutral"}
+    extended = extension20 > 8 or extension50 > 15 or rsi > 75 or breakout_distance > 5
+    breakout = price > high
+    near_support = any(0 <= price / ma - 1 <= 0.05 and 0.94 <= low / ma <= 1.02 for ma in (sma20, sma50))
+    rebound = near_support and price > previous and not breakout
+
+    result["entry_score"] = round(
+        10 * sum(trend_checks) + (35 if not extended and (breakout or rebound) else 0)
+        + 15 * min(volume / 1.5, 1) + (10 if momentum_ok else 0), 2,
+    )
+    if not trend_ok:
+        result["entry_setup"] = "WAIT_FOR_TREND"
+        return result, ["Wait for price above the 50-day average, rising 50-day average and aligned 20/50/200-day trend"]
+    if extended:
+        result["entry_setup"] = "WAIT_FOR_PULLBACK"
+        return result, ["Price or RSI is extended; wait for a controlled pullback"]
+    if not momentum_ok:
+        result["entry_setup"] = "WAIT_FOR_CONFIRMATION"
+        return result, ["Wait for entry confirmation (RSI 50–75, non-bearish trend)"]
+    if breakout or rebound:
+        required_volume = 1.5 if breakout else 1.0
+        if volume < required_volume:
+            result["entry_setup"] = "WAIT_FOR_VOLUME"
+            return result, [f"{'Breakout' if breakout else 'Pullback rebound'} needs volume of at least {required_volume:.1f}× the prior 20-session average"]
+        result["entry_setup"] = "CONFIRMED_BREAKOUT" if breakout else "CONFIRMED_PULLBACK"
+        return result, []
+    if near_support:
+        result["entry_setup"] = "WAIT_FOR_CONFIRMATION"
+        return result, ["Wait for a rising close to confirm the pullback rebound"]
+    result["entry_setup"] = "WAIT_FOR_SETUP"
+    return result, ["Wait for a 20-session resistance breakout or a supported moving-average pullback"]
+
+
+MAX_DOWNSIDE_PCT = 8
+MIN_REWARD_RISK = 2
+
+
+def evaluate_setup_risk(record: dict, prior_low_20d: float | None) -> tuple[dict, list[str]]:
+    """Screen a conditional one-range move above resistance at the observed close."""
+    result = {"setup_stop": None, "setup_downside_pct": None, "breakout_scenario": None,
+              "setup_reward_risk": None, "setup_risk_ok": None}
+    price, atr, high, support = (number(record, field) for field in
+                                 ("price", "atr", "prior_high_20d", "prior_low_5d"))
+    low = prior_low_20d
+    if (record.get("price_history_source") != "nse_bhavcopy"
+            or any(v is None or not isfinite(v) or v <= 0 for v in (price, atr, high, support, low))
+            or not low <= support <= high):
+        return result, ["Aligned NSE trading range and positive ATR required for risk review"]
+
+    # Allow for normal volatility and a break below the recent swing low.
+    stop = round(min(price - 2 * atr, support - 0.5 * atr), 2)
+    scenario = round(high + (high - low), 2)
+    if not 0 < stop < price or high <= low or not isfinite(scenario):
+        return result, ["Invalid stop or trading range requires review"]
+
+    downside = price - stop
+    risk_pct = 100 * downside / price
+    multiple = (scenario - price) / downside
+    reasons = []
+    if risk_pct > MAX_DOWNSIDE_PCT and not isclose(risk_pct, MAX_DOWNSIDE_PCT):
+        reasons.append(f"Stop distance exceeds {MAX_DOWNSIDE_PCT}% of close")
+    if multiple < MIN_REWARD_RISK and not isclose(multiple, MIN_REWARD_RISK):
+        reasons.append(f"Breakout scenario offers less than {MIN_REWARD_RISK}× downside")
+    result.update(setup_stop=stop, setup_downside_pct=round(risk_pct, 2),
+                  breakout_scenario=scenario, setup_reward_risk=round(multiple, 2),
+                  setup_risk_ok=not reasons)
+    return result, reasons
+
+
+def evaluate_pick(record: dict, reference_date: date, *, leadership: dict | None = None) -> dict:
     """Return screening state, evidence, and entry-readiness without mutating inputs."""
     fields = stock_signal_fields(record, reference_date=reference_date)
     failures, pending = [], []
@@ -125,7 +222,6 @@ def evaluate_pick(record: dict, reference_date: date) -> dict:
     pe, peg = number(record, "pe_ratio"), number(record, "peg_ratio")
     debt, cash = number(record, "debt_equity"), number(record, "cfo_pat_ratio")
     cap = number(record, "market_cap_cr")
-    rsi = number(record, "rsi")
     pledge = number(record, "pledge_pct")
 
     price = number(record, "price")
@@ -133,8 +229,8 @@ def evaluate_pick(record: dict, reference_date: date) -> dict:
         failures.append("Valid positive price unavailable")
 
     for value, minimum, label in (
-        (score, 65, "Nexus score below 65"), (confidence, 70, "Data confidence below 70%"),
-        (ret3, 0.05, "3-month return below 5%"), (ret6, 0.10, "6-month return below 10%"),
+        (score, MIN_SCREEN_SCORE, "Nexus score below 65"), (confidence, 70, "Data confidence below 70%"),
+        (ret3, MIN_RETURN_3M, "3-month return below 5%"), (ret6, MIN_RETURN_6M, "6-month return below 10%"),
         (rs, 1.05, "6-month relative strength below 1.05"),
         (growth, 10, "Sales growth below 10%"), (roe, 12, "ROE below 12%"),
         (cash, 0.8, "Cash conversion below 0.8"), (cap, 100, "Market cap below ₹100 crore"),
@@ -183,16 +279,23 @@ def evaluate_pick(record: dict, reference_date: date) -> dict:
     if (history_bars is None or history_bars <= 126
             or record.get("price_history_source") not in {"nse_bhavcopy", "yfinance"}):
         pending.append("6-month price history not verified")
-    timing_ok = (rsi is not None and 50 <= rsi <= 75
-                 and str(record.get("technical_signal") or "").lower() in {"bullish", "neutral"})
-    if not timing_ok:
-        pending.insert(0, "Wait for entry confirmation (RSI 50–75, non-bearish trend)")
+    entry, entry_pending = evaluate_entry(record)
+    timing_ok = not entry_pending
     if fields["signal_action"] != "BUY" and fields["buy_eligible"]:
         pending.append("Underlying score rating requires review")
 
     quarterly, quarterly_failures, quarterly_pending = evaluate_quarterly_growth(record, reference_date)
     failures.extend(quarterly_failures)
-    pending.extend(quarterly_pending)
+
+    relative, leadership_pending = evaluate_leadership(record, leadership or {})
+    risk, risk_pending = evaluate_setup_risk(record, number(relative, "prior_low_20d"))
+    # Keep each check independent. A breakout alone cannot clear a filing or pledge review.
+    checks = {"screen": pending, "earnings": quarterly_pending, "entry": entry_pending,
+              "leadership": leadership_pending, "risk": risk_pending}
+    remaining = [name for name, reasons in checks.items() if reasons] if not failures else []
+    evidence_ok = not failures and not pending and not quarterly_pending
+    pre_risk_ready = evidence_ok and timing_ok and not leadership_pending
+    pending = [reason for reasons in checks.values() for reason in reasons] if not failures else []
 
     pick_score = None
     if failures:
@@ -203,27 +306,32 @@ def evaluate_pick(record: dict, reference_date: date) -> dict:
         momentum = 100 * (0.4 * min(ret3 / 0.30, 1) + 0.4 * min(ret6 / 0.60, 1)
                           + 0.2 * min((rs - 1) / 0.40, 1))
         valuation = 100 * min(20 / pe, 1)
-        # Allocate 25% to quarterly evidence and retain the previous relative
-        # weights across the remaining factors. Missing evidence earns no points.
-        previous_score = 0.5 * momentum + 0.35 * score + 0.15 * valuation
-        pick_score = round(0.75 * previous_score + 0.25 * (quarterly["quarterly_growth_score"] or 0), 2)
+        # Reallocate ten points of momentum to cross-sectional leadership.
+        pick_score = round(0.20 * momentum + 0.21 * score + 0.09 * valuation
+                           + 0.25 * (quarterly["quarterly_growth_score"] or 0)
+                           + 0.15 * (entry["entry_score"] or 0)
+                           + 0.10 * (relative.get("leadership_score") or 0), 2)
 
     if status != "READY" and fields["signal_action"] == "BUY":
         fields["signal_action"] = "WATCH"
-    return {**fields, **quarterly, "pick_status": status, "pick_score": pick_score,
-            "pick_reasons": failures + pending if failures or pending else ["All screen and entry checks passed"],
-            "pick_timing_ok": timing_ok, "liquidity_score": liquidity}
+    return {**fields, **quarterly, **entry, **relative, **risk, "pick_status": status, "pick_score": pick_score,
+            "pick_reasons": failures + pending if failures or pending else ["All screen, leadership, entry and risk checks passed"],
+            "remaining_checks": remaining, "pick_evidence_ok": evidence_ok,
+            "pre_risk_ready": pre_risk_ready, "pick_timing_ok": timing_ok, "liquidity_score": liquidity}
 
 
 def rank_current_picks(records: list[dict], *, reference_date: date | None = None) -> list[dict]:
     """Evaluate the entire current universe before truncating the display list."""
     reference = reference_date or datetime.now(ZoneInfo("Asia/Kolkata")).date()
-    ranked = [{**record, **evaluate_pick(record, reference)} for record in records]
+    leadership = universe_leadership(records, reference)
+    ranked = [{**record, **evaluate_pick(record, reference, leadership=leadership)} for record in records]
     priority = {"READY": 0, "WATCH": 1, "OUTSIDE_SCREEN": 2}
     def rank_key(row):
         candidate = row["pick_status"] != "OUTSIDE_SCREEN"
         return (priority[row["pick_status"]], candidate and not row["buy_eligible"],
-                candidate and not row["pick_timing_ok"], -(row["pick_score"] or 0),
+                candidate and not row["pick_evidence_ok"],
+                candidate and not row["pick_timing_ok"], candidate and not row.get("leadership_ok"),
+                candidate and not row.get("setup_risk_ok"), -(row["pick_score"] or 0),
                 -(number(row, "score") or 0), str(row.get("symbol") or ""))
 
     ranked.sort(key=rank_key)

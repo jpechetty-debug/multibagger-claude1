@@ -79,7 +79,9 @@ async def test_scan_route_persists_partial_results_and_tracks_duplicate(simulate
                 "Pledge_Published_Date": "2024-04-21", "Price_History_Source": "nse_bhavcopy",
                 "Quarter_End": "2024-03-31", "Quarterly_As_Of_Date": "2024-05-25", "Quarterly_Source": "screener_in",
                 "Quarterly_Date_Estimated": False, "Qtr_Sales_YoY%": 15, "Qtr_OPM%": 22,
-                "Qtr_OPM_Year_Ago%": 20, "Earnings_Velocity_YoY%": 30}
+                "Qtr_OPM_Year_Ago%": 20, "Earnings_Velocity_YoY%": 30,
+                "SMA_20": 145, "SMA_50": 140, "SMA_200": 120, "SMA_50_Change_20D%": 3,
+                "Prior_High_20D": 149, "Prior_Low_5D": 142, "Volume_Ratio_20D": 1.7, "Previous_Close": 148}
 
     monkeypatch.setattr("scripts.internal.screener.get_stock_data", fetch)
     async with main.app.router.lifespan_context(main.app):
@@ -109,6 +111,8 @@ async def test_scan_route_persists_partial_results_and_tracks_duplicate(simulate
         assert conn.execute("SELECT avg_volume_10d, last_price_date, history_bars_1y FROM multibaggers WHERE symbol='AAA.NS'").fetchone() == (700_000, "2024-06-01", 250)
         assert conn.execute("SELECT quarter_end, quarterly_as_of_date, quarterly_sales_yoy, quarterly_operating_margin FROM multibaggers WHERE symbol='AAA.NS'").fetchone() == ("2024-03-31", "2024-05-25", 15, 22)
         assert conn.execute("SELECT report_date, quarterly_as_of_date, quarterly_sales_yoy, quarterly_operating_margin_year_ago FROM fundamentals_pit WHERE symbol='AAA.NS'").fetchone() == ("2024-03-31", "2024-05-25", 15, 20)
+        assert conn.execute("SELECT sma_200, prior_high_20d, volume_ratio_20d FROM multibaggers WHERE symbol='AAA.NS'").fetchone() == (120, 149, 1.7)
+        assert conn.execute("SELECT sma_200, prior_high_20d, volume_ratio_20d FROM fundamentals_pit WHERE symbol='AAA.NS'").fetchone() == (120, 149, 1.7)
 
 
 @pytest.mark.asyncio
@@ -250,3 +254,40 @@ def test_celery_single_worker_runs_chord_without_blocking(simulated_scan, monkey
             assert conn.execute("SELECT COUNT(*) FROM multibaggers").fetchone()[0] == (0 if hard_failure else 2)
     finally:
         app.conf.update(original)
+
+
+def test_partial_coverage_scan_retains_missing_date_evidence_and_prior_records(simulated_scan, monkeypatch):
+    from datetime import timedelta
+
+    from modules.data_layer import data_freshness as freshness
+    from worker import auto_refresh
+
+    repository.init_db()
+    today = freshness._market_today()
+    observed = (today - timedelta(days=1)).isoformat()
+    with sqlite3.connect(simulated_scan) as conn:
+        conn.executemany("INSERT INTO multibaggers (symbol, score, price) VALUES (?, ?, ?)",
+                         [("BBB.NS", 65, 100), ("BAD.NS", 62, 75)])
+    monkeypatch.setattr(freshness, "_get_stocks_connection", lambda: sqlite3.connect(simulated_scan))
+    monkeypatch.setattr(auto_refresh, "due_symbols", lambda: ["AAA.NS", "BAD.NS"])
+    processed = []
+
+    async def fetch(symbol, regime, version, manager):
+        assert manager.force_fundamental_refresh
+        processed.append(symbol)
+        return {"symbol": symbol, "Symbol": symbol, "Score": 82, "Price": 99, "Data_Source": "screener_in",
+                "As_Of_Date": observed, "Quarter_End": (today - timedelta(days=65)).isoformat() if symbol == "AAA.NS" else None,
+                "Last_Price_Date": observed}
+
+    monkeypatch.setattr(scanning, "scan_stock", fetch)
+    monkeypatch.setenv("AUTO_REFRESH_BATCH_SIZE", "2")
+    assert jobs.create_job("repair", "coverage", "asyncio", "coverage")[1]
+    assert jobs.start_job("repair")
+    result = auto_refresh.run_coverage_batch("repair")
+    assert sorted(processed) == ["AAA.NS", "BAD.NS"]
+    assert result["persisted"] == result["failed"] == 1
+    assert jobs.get_job("repair")["status"] == "partial"
+    with closing(sqlite3.connect(simulated_scan)) as conn:
+        assert conn.execute("SELECT symbol, score FROM multibaggers ORDER BY symbol").fetchall() == [
+            ("AAA.NS", 82), ("BAD.NS", 62), ("BBB.NS", 65)]
+        assert conn.execute("SELECT symbol, source_as_of_date FROM fundamentals_pit").fetchall() == [("AAA.NS", observed)]

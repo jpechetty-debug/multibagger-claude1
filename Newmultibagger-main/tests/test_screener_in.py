@@ -558,3 +558,45 @@ class TestDataServiceIntegration:
         as_of = result["As_Of_Date"]
         normalised = normalize_as_of_date(as_of)
         assert normalised == "2024-10-30"
+
+
+def test_older_consolidated_page_retries_the_company_root(monkeypatch):
+    import asyncio
+
+    from modules.adapters import screener_in as adapter
+
+    provider = ScreenerInProvider(executor=None)
+    provider.available = True
+    monkeypatch.setattr(adapter, "SCREENER_STATEMENT", "consolidated")
+    pages = {
+        "https://www.screener.in/company/DEMO/consolidated/": SAMPLE_HTML.replace("2024", "2012").replace("2023", "2011").replace("2022", "2010"),
+        "https://www.screener.in/company/DEMO/": SAMPLE_HTML,
+    }
+    monkeypatch.setattr(adapter, "SCREENER_BASE_URL", "https://www.screener.in")
+    monkeypatch.setattr(provider, "_fetch_html", pages.__getitem__)
+    result = asyncio.run(provider.fetch_fundamentals("DEMO.NS"))
+    assert result["Quarter_End"] == "2024-09-30"
+    assert result["Quarterly_Source"] == "screener_in_standalone"
+    assert result["As_Of_Date"] == "2024-10-30"
+
+    pages["https://www.screener.in/company/DEMO/"] = SAMPLE_HTML.replace("2024", "2010").replace("2023", "2009").replace("2022", "2008")
+    assert asyncio.run(provider.fetch_fundamentals("DEMO.NS"))["Quarter_End"] == "2012-09-30"
+
+
+def test_bse_lookup_checks_exchange_symbol_before_merging(monkeypatch):
+    import asyncio
+
+    from modules.adapters import screener_in as adapter
+
+    provider = ScreenerInProvider(executor=None)
+    provider.available = True
+    monkeypatch.setattr(adapter, "_BSE_COMPANIES", {"CHECK": "500123"})
+    monkeypatch.setattr(adapter, "SCREENER_STATEMENT", "consolidated")
+    assert "/company/500123/" in provider._symbol_to_url("CHECK.BO")
+    assert "/company/CHECK/" in provider._symbol_to_url("CHECK.NS")
+    link = '<a href="https://www.bseindia.com/stock-share-price/example/CHECK/500123/">BSE</a>'
+    page = SAMPLE_HTML.replace("</body>", link + "</body>")
+    monkeypatch.setattr(provider, "_fetch_html", lambda url: page)
+    assert asyncio.run(provider.fetch_fundamentals("CHECK.BO"))["Symbol"] == "CHECK.BO"
+    with pytest.raises(ValueError):
+        asyncio.run(provider.fetch_fundamentals("OTHER.BO"))

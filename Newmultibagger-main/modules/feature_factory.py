@@ -434,7 +434,7 @@ def _compute_pe_vs_sector(df: pd.DataFrame) -> dict:
 
     for _key, group in _peer_groups(df):
         pe_vals = pd.to_numeric(group["pe_ratio"], errors="coerce")
-        median_pe = pe_vals.median()
+        median_pe = pe_vals.median() if pe_vals.notna().any() else np.nan
         if median_pe is None or median_pe == 0 or not math.isfinite(median_pe):
             result.update(dict.fromkeys(group.index, np.nan))
             continue

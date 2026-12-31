@@ -198,6 +198,8 @@ async def get_multibaggers(request: Request, as_of_date: str | None = None):
 
         def _run_duckdb_sort():
             import json
+            from modules.data_layer.data_freshness import active_scan_symbols
+            from modules.symbol_utils import canonical_symbol
             try:
                 df = duck_conn.execute(
                     "SELECT * FROM sqlite_db.multibaggers"
@@ -216,6 +218,10 @@ async def get_multibaggers(request: Request, as_of_date: str | None = None):
                     conn.close()
             if df.empty:
                 return []
+            # Retired tickers remain in storage for historical queries. Remove
+            # them before computing today's ranks and sector peer counts.
+            active = set(active_scan_symbols())
+            df = df.loc[df["symbol"].map(canonical_symbol).isin(active)]
             df = df.replace([np.inf, -np.inf], np.nan).replace({np.nan: None})
             return json.loads(df.to_json(orient="records", double_precision=10, date_format="iso"))
 

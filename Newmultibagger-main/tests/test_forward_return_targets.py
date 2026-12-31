@@ -21,6 +21,7 @@ def closes(monkeypatch):
     )
     prices["date"] = pd.to_datetime(prices["date"])
     monkeypatch.setattr("modules.data_layer.price_history.load_closes", lambda: prices.copy())
+    return prices
 
 
 def test_forward_return_from_adjusted_closes(closes):
@@ -38,7 +39,17 @@ def test_forward_return_from_adjusted_closes(closes):
 
 def test_unelapsed_horizon_is_dropped(closes):
     pit = pd.DataFrame({"symbol": ["AAA.NS"], "as_of_date": ["2026-09-10"], "pit_price": [130.0]})
-    assert te.build_training_targets(pit, horizon_months=3).empty
+    result = te.build_training_targets(pit, horizon_months=3)
+    assert result.empty
+    assert result.attrs["coverage"]["entry_window_open"] == 1
+    assert result.attrs["coverage"]["entry_window_elapsed"] == 0
+
+
+def test_forward_coverage_separates_price_gaps_from_immature_returns(closes):
+    pit = pd.DataFrame({"symbol": ["AAA.NS", "NONE.NS"], "as_of_date": ["2026-06-09"] * 2})
+    coverage = te.build_training_targets(pit, horizon_months=6).attrs["coverage"]
+    assert coverage["entry_window_elapsed"] == coverage["pending_horizon"] == 1
+    assert coverage["earliest_exit_due"] == "2026-12-10"
 
 
 def test_price_labels_preserve_exchange_and_exclude_nonpositive_prices(monkeypatch):
@@ -53,6 +64,48 @@ def test_price_labels_preserve_exchange_and_exclude_nonpositive_prices(monkeypat
     result = te.build_training_targets(pit)
     assert result["symbol"].tolist() == ["AAA.BO"]
     assert result.iloc[0]["forward_return"] == pytest.approx(0.25)
+
+
+def test_validation_uses_exact_benchmark_sessions_and_cutoff(closes, monkeypatch):
+    from datetime import date
+
+    from modules.data_layer.price_history import BENCHMARK_SYMBOL
+    from modules.feature_factory import EXTENDED_FEATURES
+    from ops.validate_ml_coverage import validate_horizons
+
+    features = pd.DataFrame([dict.fromkeys(EXTENDED_FEATURES, 1.0)])
+    features["symbol"] = "AAA.NS"
+    features["as_of_date"] = "2026-06-09"
+    index = pd.DataFrame({
+        "symbol": BENCHMARK_SYMBOL,
+        "date": pd.to_datetime(["2026-06-10", "2026-09-09", "2026-09-10"]),
+        "close": [100, 99, 110],
+    })
+    prices = pd.concat([closes, index], ignore_index=True)
+    early, audit = validate_horizons(features, prices, date(2026, 9, 9), closes)
+    assert early["horizons"]["3"]["mature"] == 0
+    assert audit["stock_return_3m"].isna().all()
+    tape = closes.astype({"date": "datetime64[us]"})
+    complete, audit = validate_horizons(features, prices, date(2026, 9, 10), tape)
+    assert complete["horizons"]["3"]["benchmark_matched"] == 1
+    assert audit.loc[0, "nifty_return_3m"] == pytest.approx(0.10)
+    assert audit.loc[0, "stock_return_3m"] == pytest.approx(0.30)
+    assert complete["horizons"]["6"]["mature"] == 0
+    assert complete["horizons"]["3"]["walk_forward"]["status"] == "SKIPPED"
+    conflict = index.tail(1).assign(close=120)
+    unmatched, audit = validate_horizons(features, pd.concat([prices, conflict]), date(2026, 9, 10), closes)
+    assert unmatched["horizons"]["3"]["missing_benchmark"] == 1
+    assert pd.isna(audit.loc[0, "nifty_return_3m"])
+    monkeypatch.setattr("ops.validate_ml_coverage.NSE_RENAMES", {"PREV": ("AAA", "2026-08-01")})
+    features["symbol"] = "PREV.NS"
+    no_trade, audit = validate_horizons(features, prices, date(2026, 9, 10), closes.iloc[:1])
+    assert no_trade["entry_status"] == {"missing_entry": 1}
+    assert no_trade["horizons"]["3"]["mature"] == 0
+    report, audit = validate_horizons(features, prices, date(2026, 9, 10), closes)
+    assert report["renamed_snapshots"] == 1
+    assert audit.loc[0, "symbol"] == "PREV.NS"
+    assert audit.loc[0, "quote_symbol"] == "AAA.NS"
+    assert audit.loc[0, "stock_return_3m"] == pytest.approx(0.30)
 
 
 def test_pit_feature_series_observes_cutoff_and_report_revisions(tmp_path, monkeypatch):
@@ -75,20 +128,38 @@ def test_pit_dataset_filters_unverified_legacy_rows(tmp_path, monkeypatch):
     db = tmp_path / "stocks.db"
     with sqlite3.connect(db) as conn:
         conn.execute("""CREATE TABLE fundamentals_pit (
-            symbol TEXT, as_of_date TEXT, source_updated_at TEXT, score REAL, price REAL, batch_id TEXT
+            symbol TEXT, as_of_date TEXT, source_updated_at TEXT, score REAL, price REAL, batch_id TEXT,
+            source_as_of_date TEXT
         )""")
         conn.execute("CREATE TABLE multibaggers (symbol TEXT, updated_at TEXT, as_of_date TEXT, score REAL, price REAL)")
-        conn.executemany("INSERT INTO fundamentals_pit VALUES (?, ?, ?, ?, ?, ?)", [
-            ("AAA.NS", "2026-06-01", "2026-06-02", 75, 100, None),
-            ("BBB.NS", "2026-06-01", "2026-06-02", 75, 100, None),
-            ("CCC.NS", "2026-06-02", "2026-06-02", 75, 100, "new-batch"),
+        conn.executemany("INSERT INTO fundamentals_pit VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            ("AAA.NS", "2026-06-01", "2026-06-02", 75, 100, None, None),
+            ("BBB.NS", "2026-06-01", "2026-06-02", 75, 100, None, None),
+            ("CCC.NS", "2026-06-02", "2026-06-02", 75, 100, "new-batch", "2026-06-01"),
+            ("DDD.NS", "2026-06-02", "2026-06-02", 75, 100, "new-batch", None),
         ])
         conn.execute("INSERT INTO multibaggers VALUES ('AAA.NS', '2026-06-02', '2026-06-01', 75, 100)")
     monkeypatch.setattr("modules.feature_factory.compute_features_batch", lambda df: pd.DataFrame({"score": df["score"]}))
     out = te.load_pit_with_features(str(db))
     assert out["symbol"].tolist() == ["AAA.NS", "CCC.NS"]
     assert (out["as_of_date"] == pd.Timestamp("2026-06-02")).all()
-    assert out.attrs["source_rows"] == 3
+    assert out.attrs["source_rows"] == 4
+    assert out.attrs["snapshot_exclusions"]["missing_or_future_source"] == 1
+
+
+def test_refresh_evidence_screen_uses_the_snapshot_day_and_excludes_sparse_history():
+    pit = pd.DataFrame({
+        "as_of_date": ["2026-12-29"] * 6,
+        "source_as_of_date": ["2026-11-14", None, "2026-06-01", "2026-11-14", "2026-11-14", "2026-11-14"],
+        "report_date": [None, None, None, "2026-12-31", None, None],
+        "price_history_source": [None] * 5 + ["nse_bhavcopy_sparse"],
+        "last_price_date": [None] * 4 + ["2026-12-30", "2026-12-28"],
+        "price": [100] * 6,
+    })
+    filtered, reasons = te._screen_snapshots(pit)
+    assert filtered.index.tolist() == [0]
+    assert sum(reasons.values()) == 5
+    assert reasons["sparse_history"] == reasons["invalid_quote_date"] == 1
 
 
 def test_sector_features_ranked_per_date_not_across_dates():

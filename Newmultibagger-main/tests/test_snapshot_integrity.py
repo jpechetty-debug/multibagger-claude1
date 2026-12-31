@@ -185,3 +185,41 @@ def test_reconciliation_keeps_only_evidenced_candidates(database_path, tmp_path)
     """) == [("AAA.NS", "2024-08-01", "2024-07-01")]
     assert rows(database_path, "SELECT COUNT(*) FROM fundamentals_pit") == [(3,)]
     assert rows(copy, "SELECT COUNT(*) FROM fundamentals_pit") == [(3,)]
+    with closing(sqlite3.connect(database_path)) as conn, conn:
+        conn.execute("UPDATE multibaggers SET updated_at='2025-01-01'")
+    second = tmp_path / "second.db"
+    counts = reconcile(database_path, second, prior_review=copy)
+    assert counts == {"verified_prior_match": 1, "source_unverified": 2}
+    assert rows(second, "SELECT symbol, as_of_date FROM fundamentals_pit_reconciled") == [
+        ("AAA.NS", "2024-08-01")
+    ]
+    with closing(sqlite3.connect(database_path)) as conn, conn:
+        conn.execute("UPDATE fundamentals_pit SET score=70 WHERE symbol='AAA.NS'")
+    assert reconcile(database_path, tmp_path / "changed.db", prior_review=second) == {"source_unverified": 3}
+
+
+def test_live_shortlist_capture_freezes_inputs_and_peers(database_path):
+    from backtest.shortlist_replay import capture_days
+
+    source = picks().assign(Rating="Buy", Sector="Tech", ATR=2.5, RSI=61, Data_Confidence=93,
+                            Technical_Signal="Bullish", Data_Quality_Flags="checked", **{
+                                "Sales_Growth_TTM%": 18, "ROE%": 15, "PEG_Ratio": 1.3,
+                            })
+    repository.save_multibaggers(source)
+    repository.save_multibaggers(source.iloc[:1].assign(ATR=2.8))
+    today = datetime.now(ZoneInfo("Asia/Kolkata")).date()
+    with closing(sqlite3.connect(database_path)) as conn:
+        conn.execute("UPDATE multibaggers SET sector='Later', score=99")
+        day, universe, captured, count = list(capture_days(conn, today))[0]
+        assert count == 2 and day == today
+        assert {row["sector"] for row in universe} == {"Tech"}
+        row = captured["AAA.NS"]
+        assert row["score"] == 80 and row["as_of_date"] == "2024-07-01"
+        assert row["rating"] == "Buy" and row["data_quality_flags"] == "checked"
+        assert row["technical_signal"] == "Bullish" and row["data_confidence"] == 93
+        assert (row["atr"], row["rsi"], row["sales_growth"], row["roe"], row["peg_ratio"]) == (2.8, 61, 18, 15, 1.3)
+        conn.execute("UPDATE fundamentals_pit SET source_updated_at='2099-01-01' WHERE symbol='AAA.NS'")
+        assert set(list(capture_days(conn, today))[0][2]) == {"BBB.NS"}
+    repository.save_multibaggers(source.iloc[:1], replace_existing=True)
+    with closing(sqlite3.connect(database_path)) as conn:
+        assert [row["symbol"] for row in list(capture_days(conn, today))[0][1]] == ["AAA.NS"]

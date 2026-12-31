@@ -66,7 +66,7 @@ Examples
     parser.add_argument("--dry-run",    action="store_true", help="Print status without training")
     parser.add_argument("--status",     action="store_true", help="Print last training metadata and walk-forward report")
     parser.add_argument("--importance", action="store_true", help="Print feature importances from trained model")
-    parser.add_argument("--reconciled-db", type=Path, help="Use the Phase 1 reconciled review database for validation")
+    parser.add_argument("--reconciled-db", type=Path, help="Use a reconciled review database for validation")
     parser.add_argument("--dataset-dir", type=Path, default=PROJECT_ROOT / "runtime" / "ml-validation",
                         help="Directory for rebuilt validation features, labels and report")
     args = parser.parse_args()
@@ -154,7 +154,7 @@ Examples
     if args.validate:
         import duckdb
 
-        from modules.scoring.ml_score import TARGET_HORIZON_MONTHS, _build_training_frame
+        from modules.scoring.ml_score import FEATURES, TARGET_HORIZON_MONTHS, _build_training_frame
         from modules.scoring.walk_forward import _save_walk_forward_report
         from modules.target_engineering import load_pit_with_features
 
@@ -166,6 +166,10 @@ Examples
             "source": str(args.reconciled_db) if args.reconciled_db else "runtime/stocks.db",
             "source_rows": raw.attrs.get("source_rows", len(raw)),
             "eligible_snapshots": len(raw),
+            "eligible_symbols": int(raw["symbol"].nunique()),
+            "feature_non_null": {name: int(raw[name].notna().sum()) for name in FEATURES},
+            "snapshot_exclusions": raw.attrs.get("snapshot_exclusions", {}),
+            "snapshot_counts": {str(day.date()): int(count) for day, count in raw.groupby("as_of_date").size().items()},
             "labeled_rows": len(labeled),
             "horizon_months": TARGET_HORIZON_MONTHS,
             "model_promoted": False,

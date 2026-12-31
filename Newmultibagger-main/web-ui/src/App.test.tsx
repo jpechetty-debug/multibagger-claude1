@@ -144,10 +144,42 @@ describe('App', () => {
     expect(screen.queryByText('Retry sync')).not.toBeInTheDocument()
   })
 
-  it('defaults to the server shortlist and lets the user review the broader feed', async () => {
+  it('shows READY first, keeps the same selection in the screener and filters by reliability', async () => {
+    getStocksMock.mockResolvedValue([
+      { ...sampleSignals[1], pickStatus: 'WATCH', pickRank: 2, dataQuality: 75 },
+      { ...sampleSignals[0], pickStatus: 'READY', pickRank: 1, pickReasons: ['All checks passed'],
+        raw: { ...sampleSignals[0].raw, ret_3m: '0.121', ret_6m: 0.28, last_price_date: '2026-12-30',
+          quarterly_source: 'screener_in_consolidated', quarterly_sales_yoy: 15 } },
+    ])
+    getRegimeMock.mockResolvedValue(sampleRegime)
+    renderApp()
+
+    expect(await screen.findByRole('button', { name: 'READY 1' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.queryByText(sampleSignals[1].name)).toBeNull()
+    await waitFor(() => expect(screen.getByText('Rank #1')).toBeVisible())
+    expect(screen.getByText('+12.1%')).toBeVisible()
+    expect(screen.getByText('+28.0%')).toBeVisible()
+    expect(screen.getByText('+15.0%')).toBeVisible()
+    expect(screen.getByText('2026-12-30')).toBeVisible()
+    expect(screen.getByText('All checks passed')).toBeVisible()
+    expect(screen.getByText('All checks passed').closest('details')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'WATCH 1' }))
+    await waitFor(() => expect(screen.getByText(sampleSignals[1].name)).toBeVisible())
+    fireEvent.click(screen.getByRole('button', { name: 'Screener' }))
+    expect(screen.getByRole('button', { name: 'WATCH 1' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: /High reliability/i }))
+    expect(screen.getByRole('button', { name: 'WATCH 0' })).toHaveAttribute('aria-pressed', 'true')
+    expect(screen.getByRole('button', { name: 'All ranked 1' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'READY 1' }))
+    expect(screen.getByText(sampleSignals[0].name)).toBeVisible()
+  })
+
+  it('defaults to WATCH when there are zero READY picks and keeps the global rank', async () => {
     getStocksMock.mockResolvedValue([
       { ...sampleSignals[0], pickStatus: 'OUTSIDE_SCREEN', pickRank: 2, score: 99 },
-      { ...sampleSignals[1], pickStatus: 'WATCH', pickRank: 1, pickScore: 77, pickReasons: ['Quote date unavailable'] },
+      { ...sampleSignals[1], pickStatus: 'WATCH', pickRank: 1, pickScore: 77, pickReasons: ['Quote date unavailable'],
+        raw: { ...sampleSignals[1].raw, remaining_checks: ['screen', 'entry'] } },
     ])
     getRegimeMock.mockResolvedValue(sampleRegime)
     renderApp()
@@ -155,7 +187,10 @@ describe('App', () => {
     expect(await screen.findByText('HDFC Bank')).toBeInTheDocument()
     expect(screen.queryByText('Infosys')).not.toBeInTheDocument()
     expect(screen.getByText('Quote date unavailable')).toBeInTheDocument()
-    fireEvent.click(screen.getByRole('button', { name: 'Show all ranked stocks' }))
+    expect(screen.getByText('Pending checks · Screen evidence · Entry setup')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'READY 0' })).toHaveAttribute('aria-pressed', 'false')
+    expect(screen.getByRole('button', { name: 'WATCH 1' })).toHaveAttribute('aria-pressed', 'true')
+    fireEvent.click(screen.getByRole('button', { name: 'All ranked 2' }))
     const infosys = await screen.findByText('Infosys')
     expect(screen.getByText('HDFC Bank').compareDocumentPosition(infosys) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })

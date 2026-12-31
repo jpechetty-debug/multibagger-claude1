@@ -89,6 +89,14 @@ class StockDataPayload(BaseModel):
     Price_Age_Days: int | None = None
     Last_Price_Date: str | None = None
     Price_History_Source: str | None = None
+    SMA_20: float | None = None
+    SMA_50: float | None = None
+    SMA_200: float | None = None
+    SMA_50_Change_20D: float | None = Field(alias="SMA_50_Change_20D%", default=None)
+    Prior_High_20D: float | None = None
+    Prior_Low_5D: float | None = None
+    Volume_Ratio_20D: float | None = None
+    Previous_Close: float | None = None
     Quarter_End: str | None = None
     As_Of_Date: str | None = None
     Quarterly_As_Of_Date: str | None = None

@@ -83,7 +83,7 @@ SCREENER_USER_AGENT = (
 # Global rate-limiter shared across all instances (one process = one rate limiter)
 _last_request_time: float = 0.0
 _request_lock = threading.Lock()
-QUARTERLY_SCHEMA_VERSION = 2
+QUARTERLY_SCHEMA_VERSION = 3
 
 
 # ── Helper: parse Indian number formats ──────────────────────────────────────
@@ -817,6 +817,28 @@ class ScreenerParser:
 
 # ── ScreenerInProvider ────────────────────────────────────────────────────────
 
+# BSE-only listings are indexed by numeric security code or the legacy
+# company slug. Check the exchange link on the response before accepting it.
+_BSE_COMPANIES = {
+    "ADCINDIA": "KRONECOMM",
+    "EXHICON": "543895",
+    "HIGHENE": "504176",
+    "NEETUYOSHI": "544434",
+    "STELLANT": "526071",
+    "TITANBIO": "524717",
+    "UNIABEXAL": "504605",
+    "VIKRAMTH": "530477",
+}
+
+
+def _company_slug(symbol: str) -> str:
+    clean = symbol.strip().upper()
+    if clean.endswith((".BO", ".BSE")):
+        code = clean.rsplit(".", 1)[0]
+        return _BSE_COMPANIES.get(code, code)
+    return clean.removesuffix(".NS")
+
+
 class ScreenerInProvider(DataProvider):
     """Screener.in free data provider.
 
@@ -850,9 +872,9 @@ class ScreenerInProvider(DataProvider):
           RELIANCE      → https://www.screener.in/company/RELIANCE/consolidated/
           HDFCBANK      → https://www.screener.in/company/HDFCBANK/consolidated/
         """
-        # Strip exchange suffixes (.NS, .BO, .BSE)
-        clean = re.sub(r"\.(NS|BO|BSE)$", "", symbol.strip().upper())
-        return f"{SCREENER_BASE_URL}/company/{clean}/{SCREENER_STATEMENT}/"
+        clean = _company_slug(symbol)
+        suffix = "" if SCREENER_STATEMENT == "standalone" else f"{SCREENER_STATEMENT}/"
+        return f"{SCREENER_BASE_URL}/company/{clean}/{suffix}"
 
     def _rate_limit(self) -> None:
         """Enforce minimum delay between requests (module-level shared state)."""
@@ -897,8 +919,8 @@ class ScreenerInProvider(DataProvider):
 
     def _try_standalone_fallback(self, symbol: str) -> str | None:
         """If consolidated page fails, try standalone."""
-        clean = re.sub(r"\.(NS|BO|BSE)$", "", symbol.strip().upper())
-        url = f"{SCREENER_BASE_URL}/company/{clean}/standalone/"
+        clean = _company_slug(symbol)
+        url = f"{SCREENER_BASE_URL}/company/{clean}/"
         return self._fetch_html(url)
 
     async def fetch_fundamentals(self, symbol: str) -> dict[str, Any]:
@@ -916,20 +938,35 @@ class ScreenerInProvider(DataProvider):
         # Fetch in executor (blocking I/O, avoids blocking the event loop)
         html = await loop.run_in_executor(self.executor, self._fetch_html, url)
 
-        # Fallback to standalone if consolidated not available
-        if html is None:
-            html = await loop.run_in_executor(
-                self.executor,
-                self._try_standalone_fallback,
-                symbol,
-            )
+        def parse_page(page):
+            if not page or ("top-ratios" not in page and "company-name" not in page):
+                return None
+            parser = ScreenerParser(page, symbol)
+            if symbol.upper().endswith((".BO", ".BSE")):
+                code = symbol.upper().rsplit(".", 1)[0]
+                # BSE links end with /<security-id>/<numeric-code>/.
+                exchange = parser.soup.select_one('a[href^="https://www.bseindia.com/stock-share-price/"]')
+                parts = str(exchange.get("href")).rstrip("/").upper().split("/") if exchange else []
+                if code not in parts[-2:]:
+                    return None
+            return parser.parse()
 
-        if html is None:
-            raise ValueError(f"ScreenerIn: no data for {symbol}")
-
-        # Minimal health check — Screener pages always have #top-ratios
-        if "top-ratios" not in html and "company-name" not in html:
-            raise ValueError(f"ScreenerIn: unexpected page content for {symbol}")
-
-        parser = ScreenerParser(html, symbol)
-        return parser.parse()
+        primary = parse_page(html)
+        # A valid consolidated page may have stopped reporting years ago.
+        # Compare whole statements so periods and ratios retain the same basis.
+        cutoff = (date.today() - timedelta(days=135)).isoformat()
+        period = (primary or {}).get("Quarter_End") or ""
+        if SCREENER_STATEMENT == "standalone" and primary and primary.get("Quarterly_Source") == "screener_in":
+            primary["Quarterly_Source"] = "screener_in_standalone"
+        if SCREENER_STATEMENT != "standalone" and period < cutoff:
+            alternate = await loop.run_in_executor(self.executor, self._try_standalone_fallback, symbol)
+            standalone = parse_page(alternate)
+            if standalone and period < (standalone.get("Quarter_End") or "") <= date.today().isoformat():
+                if standalone.get("Quarterly_Source") == "screener_in":
+                    standalone["Quarterly_Source"] = "screener_in_standalone"
+                return standalone
+            if not primary:
+                primary = standalone
+        if not primary:
+            raise ValueError(f"ScreenerIn: no usable page for {symbol}")
+        return primary

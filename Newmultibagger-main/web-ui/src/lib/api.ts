@@ -22,6 +22,7 @@ import {
   type SwarmAlert,
   type ScanSubmission,
   type ScanJob,
+  type ShortlistValidation,
 } from './contracts'
 
 const BASE_URL = ''
@@ -257,6 +258,9 @@ export const api = {
   getSwarmAlerts: async (): Promise<SwarmAlert[]> => {
     return fetchJson<SwarmAlert[]>('/swarm/alerts')
   },
+
+  getShortlistValidation: () => fetchJson<ShortlistValidation>('/api/validation/shortlist'),
+  replayShortlist: () => fetchJson<ShortlistValidation>('/api/validation/shortlist/replay', 120000, 'POST'),
 
   getValidationDashboard: async (): Promise<any> => {
     return fetchJson<any>('/api/validation/dashboard')

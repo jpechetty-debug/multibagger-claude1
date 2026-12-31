@@ -1,6 +1,27 @@
 export type SignalAction = 'BUY' | 'WATCH' | 'REJECT' | 'DISQUALIFIED'
 export type FreshnessStatus = 'FRESH' | 'STALE' | 'EXPIRED' | 'UNKNOWN'
 export type PickStatus = 'READY' | 'WATCH' | 'OUTSIDE_SCREEN'
+export const PICK_CHECKS = {
+  screen: 'Screen evidence',
+  earnings: 'Earnings',
+  entry: 'Entry setup',
+  leadership: 'Leadership',
+  risk: 'Risk',
+}
+
+export function pendingChecks(stock: { remaining_checks?: string[] | null }) {
+  return (stock.remaining_checks ?? []).map(key => PICK_CHECKS[key as keyof typeof PICK_CHECKS] ?? key).join(' · ')
+}
+export const ENTRY_SETUP_LABELS: Record<string, string> = {
+  CONFIRMED_BREAKOUT: 'Confirmed breakout',
+  CONFIRMED_PULLBACK: 'Confirmed pullback',
+  WAIT_FOR_PULLBACK: 'Wait for pullback',
+  WAIT_FOR_VOLUME: 'Wait for volume',
+  WAIT_FOR_TREND: 'Wait for trend',
+  WAIT_FOR_CONFIRMATION: 'Wait for confirmation',
+  WAIT_FOR_SETUP: 'Wait for setup',
+  DATA_INCOMPLETE: 'Entry data incomplete',
+}
 
 export interface BackendRegimeStatusResponse {
   regime: string
@@ -44,6 +65,8 @@ export interface BackendStockRecord {
   pick_rank?: number | null
   pick_score?: number | null
   pick_reasons?: string[] | null
+  pick_evidence_ok?: boolean | null
+  remaining_checks?: string[] | null
   last_price_date?: string | null
   price_history_source?: string | null
   avg_volume_10d?: number | null
@@ -63,6 +86,34 @@ export interface BackendStockRecord {
   quarterly_pat_acceleration?: number | null
   quarterly_operating_margin_delta?: number | null
   quarterly_net_margin_delta?: number | null
+  entry_setup?: string | null
+  entry_score?: number | null
+  leadership_date?: string | null
+  sector_peer_count?: number | null
+  market_sample_size?: number | null
+  sector_rs_percentile?: number | null
+  market_rs_percentile?: number | null
+  sector_excess_3m_pp?: number | null
+  sector_excess_6m_pp?: number | null
+  leadership_score?: number | null
+  leadership_ok?: boolean | null
+  prior_low_20d?: number | null
+  setup_stop?: number | null
+  setup_downside_pct?: number | null
+  breakout_scenario?: number | null
+  setup_reward_risk?: number | null
+  setup_risk_ok?: boolean | null
+  entry_breakout_distance_pct?: number | null
+  entry_extension_20d_pct?: number | null
+  entry_extension_50d_pct?: number | null
+  sma_20?: number | null
+  sma_50?: number | null
+  sma_200?: number | null
+  sma_50_change_20d?: number | null
+  prior_high_20d?: number | null
+  prior_low_5d?: number | null
+  volume_ratio_20d?: number | null
+  previous_close?: number | null
   [key: string]: unknown
 }
 
@@ -194,6 +245,17 @@ export interface DataFreshnessResponse {
     next_expected?: string
     job_status?: string
     job_timestamp?: string
+    automatic?: {
+      enabled: boolean
+      interval_minutes?: number
+      batch_size?: number
+      status?: string
+      total?: number | null
+      processed?: number
+      saved?: number
+      failed?: number
+      started_at?: string
+    }
     job_progress?: {
       total: number | null
       processed: number
@@ -377,4 +439,98 @@ export interface ScanJob {
     sample_failures: { symbol: string; error: string | null }[]
   }
   result: { total: number; success: number; failed: number; persisted: number } | null
+}
+
+
+export type ReplayScreen = 'ready' | 'before_risk' | 'score_only'
+
+interface WatchObservation {
+  scan_date: string
+  quote_date: string | null
+  status: PickStatus
+  setup: string
+  checks: string[]
+}
+
+export interface WatchProgress {
+  symbol: string
+  first_watch: string
+  first_ready: string | null
+  scan_count: number
+  quote_count: number
+  previous: WatchObservation | null
+  latest: WatchObservation
+}
+
+export interface ReadyProgress {
+  symbol: string
+  decision: string
+  entry: string | null
+  entry_priced: boolean
+  benchmark_entry_priced?: boolean | null
+  latest_close_missing?: boolean
+  mark?: {
+    as_of: string
+    stock_entry: number | null
+    stock_close: number | null
+    benchmark_entry: number | null
+    benchmark_close: number | null
+    net_pct: number | null
+    benchmark_pct: number | null
+    excess_pp: number | null
+  } | null
+  stop_verified: boolean
+  windows: {
+    sessions: number
+    elapsed: number
+    status: 'pending' | 'incomplete' | 'complete'
+    missing_closes: number
+    drawdown_pct: number | null
+    stop_breach: string | null
+    net_pct: number | null
+    benchmark_pct: number | null
+    excess_pp: number | null
+    loss: boolean | null
+    lagged: boolean | null
+  }[]
+}
+
+export interface ShortlistValidation {
+  state: 'missing' | 'unreadable' | 'updated' | 'historical' | 'available'
+  captures: { dates: number; rows: number; with_peers: number; latest: string | null } | null
+  report: {
+    cutoff: string
+    last_benchmark_close: string | null
+    benchmark: string
+    baseline: string
+    cost_bps_per_side: number
+    coverage_gaps: string[]
+    audit: {
+      live_screen_rows: number
+      replayed_dates: number
+      aligned_peer_comparisons: number
+      ready_signals: number
+      WATCH: number
+      watch_entries: Record<string, number>
+      watch_progress: WatchProgress[] | null
+      ready_progress?: ReadyProgress[] | null
+    }
+    summary: {
+      screen: ReplayScreen
+      sessions: number
+      signals: number
+      pending_dates: number
+      incomplete_dates: number
+      complete_dates: number
+      net_pct: number | null
+      benchmark_pct: number | null
+      excess_pp: number | null
+    }[]
+    risk_comparison: {
+      sessions: number
+      matched_dates: number
+      all_filtered_dates: number
+      mean_risk_filter_delta_pp: number | null
+    }[]
+  } | null
 }

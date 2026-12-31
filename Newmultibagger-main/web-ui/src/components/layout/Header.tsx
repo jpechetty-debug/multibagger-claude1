@@ -42,7 +42,7 @@ export function Header({
   error,
 }: HeaderProps) {
   return (
-    <header className="p-8 pb-0 flex justify-between items-start gap-6 flex-col lg:flex-row">
+    <header className="relative mx-auto flex max-w-[1600px] flex-col justify-between gap-3 px-3 pt-3 sm:px-6 sm:pt-6 lg:flex-row lg:items-center lg:px-8">
       <motion.div
         initial={{ opacity: 0, x: -20 }}
         animate={{ opacity: 1, x: 0 }}
@@ -52,12 +52,12 @@ export function Header({
           <div className="flex h-10 w-10 select-none items-center justify-center rounded-lg bg-brand-primary font-display text-xl font-bold text-brand-bg">
             S
           </div>
-          <h1 className="font-display text-3xl font-extrabold tracking-tight">
+          <h1 className="font-display text-lg sm:text-3xl font-extrabold tracking-tight">
             SOVEREIGN
-            <span className="ml-2 text-brand-primary">v9.5</span>
+            <span className="ml-2 hidden text-brand-primary sm:inline">v9.5</span>
           </h1>
         </div>
-        <p className="pl-1 font-mono text-[10px] font-bold uppercase tracking-widest text-brand-text-dim">
+        <p className="hidden pl-1 sm:block font-mono text-[10px] font-bold uppercase tracking-widest text-brand-text-dim">
           Institutional Quant Terminal
         </p>
       </motion.div>
@@ -65,10 +65,10 @@ export function Header({
       <motion.div
         initial={{ opacity: 0, x: 20 }}
         animate={{ opacity: 1, x: 0 }}
-        className="flex gap-4 items-center"
+        className="flex flex-wrap items-center justify-between gap-2 sm:gap-4"
       >
-        <div className="group flex items-center gap-4 rounded-xl border border-brand-border bg-brand-card/30 backdrop-blur-md px-4 py-3 transition-all hover:border-brand-primary/30">
-          <div className="flex flex-col gap-2">
+        <div className="group flex items-center gap-2 sm:gap-4 rounded-xl border border-brand-border bg-brand-card/30 backdrop-blur-md px-2 py-1.5 sm:px-4 sm:py-3 transition-all hover:border-brand-primary/30">
+          <div className="flex flex-col gap-1 sm:gap-2">
             <span className="text-[8px] font-bold uppercase tracking-tighter text-brand-text-dim">
               Market Regime
             </span>
@@ -97,7 +97,7 @@ export function Header({
               </p>
             )}
           </div>
-          <div className="flex h-8 w-8 items-center justify-center rounded-full border-2 border-brand-primary/20 transition-transform group-hover:scale-110">
+          <div className="hidden h-8 w-8 sm:flex items-center justify-center rounded-full border-2 border-brand-primary/20 transition-transform group-hover:scale-110">
             <TrendingUp className="h-4 w-4 text-brand-primary" />
           </div>
         </div>
@@ -178,7 +178,7 @@ function HeaderNavLinks() {
             : isScanning ? 'Scan queued…' : '')
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="absolute right-3 top-3 flex items-center gap-1 sm:static sm:gap-2">
       <button
         onClick={handleRescan}
         disabled={isScanning}

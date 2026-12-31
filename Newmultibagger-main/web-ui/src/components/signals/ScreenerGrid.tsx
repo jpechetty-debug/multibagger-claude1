@@ -1,3 +1,4 @@
+import { returnFraction } from './shortlistMetrics'
 import type { ReactNode } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
@@ -11,7 +12,9 @@ import {
 } from 'lucide-react'
 import { useState, useMemo } from 'react'
 
-import type { SignalData } from '../../lib/contracts'
+import { ENTRY_SETUP_LABELS, pendingChecks, type SignalData } from '../../lib/contracts'
+import { ShortlistFilters, type ShortlistFilterProps } from './ShortlistFilters'
+import { ShortlistEvidence } from './ShortlistEvidence'
 
 interface ScreenerGridProps {
   signals: SignalData[]
@@ -25,8 +28,7 @@ interface ScreenerGridProps {
   onSearch: (term: string) => void
   highReliabilityOnly: boolean
   onToggleReliability: (val: boolean) => void
-  shortlistOnly: boolean
-  onToggleShortlist: (val: boolean) => void
+  shortlist: ShortlistFilterProps
 }
 
 type SortField = 'pickRank' | 'score' | 'ret3m' | 'ret6m' | 'roe' | 'pe' | 'fScore' | 'marketCapCr' | 'symbol'
@@ -44,8 +46,7 @@ export function ScreenerGrid({
   onSearch,
   highReliabilityOnly,
   onToggleReliability,
-  shortlistOnly,
-  onToggleShortlist,
+  shortlist,
 }: ScreenerGridProps) {
   const [sortField, setSortField] = useState<SortField>('pickRank')
   const [sortDir, setSortDir] = useState<SortDir>('asc')
@@ -73,9 +74,11 @@ export function ScreenerGrid({
         aVal = a.symbol
         bVal = b.symbol
       } else if (sortField === 'ret3m' || sortField === 'ret6m') {
-         const field = sortField === 'ret3m' ? 'ret_3m' : 'ret_6m'
-         aVal = Number(a.raw?.[field] ?? 0)
-         bVal = Number(b.raw?.[field] ?? 0)
+        const field = sortField === 'ret3m' ? 'ret_3m' : 'ret_6m'
+        const left = returnFraction(a.raw[field])
+        const right = returnFraction(b.raw[field])
+        if (left == null || right == null) return Number(left == null) - Number(right == null)
+        return sortDir === 'asc' ? left - right : right - left
       } else if (sortField === 'fScore') {
          aVal = Number(a.raw?.f_score ?? 0)
          bVal = Number(b.raw?.f_score ?? 0)
@@ -102,10 +105,10 @@ export function ScreenerGrid({
   const isEmptySearch = !loading && totalSignalCount > 0 && signals.length === 0
 
   return (
-    <main className="p-8 pt-12 max-w-[1400px] mx-auto">
-      <div className="mb-6 flex items-center justify-between">
+    <main className="p-3 sm:p-6 lg:p-8 max-w-[1600px] mx-auto">
+      <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
         <div className="space-y-2">
-          <h2 className="font-display text-3xl font-black tracking-tight flex items-center gap-3">
+          <h2 className="font-display text-xl sm:text-3xl font-black tracking-tight flex flex-wrap items-center gap-3">
             <Database className="w-8 h-8 text-brand-primary" />
             Quantitative Screener
             <span className="inline-flex items-center gap-1.5 rounded-full bg-brand-primary/15 border border-brand-primary/30 px-3 py-1 text-xs font-mono font-black uppercase tracking-widest text-brand-primary">
@@ -113,31 +116,24 @@ export function ScreenerGrid({
             </span>
           </h2>
           <p className="max-w-2xl text-sm leading-relaxed text-brand-text-dim">
-            Momentum and growth candidates for a 3–12 month horizon. Quarterly earnings and margin trends contribute 25% of the pick score.
+            Momentum and growth candidates for a 3–12 month horizon. Quarterly earnings contribute 25% and confirmed entry timing contributes 15% of the pick score.
           </p>
           <p className="text-xs text-brand-text-dim">
             Last stock sync {lastUpdated ? new Date(lastUpdated).toLocaleString() : 'pending'}
           </p>
         </div>
-        <div className="flex items-center gap-4">
-          <div className="relative w-64">
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="relative w-full sm:w-64">
              <input
               type="text"
               value={searchTerm}
-              placeholder="Filter ticker..."
+              aria-label="Filter screener"
+              placeholder="Search ticker, company or sector"
               onChange={(e) => onSearch(e.target.value)}
               className="w-full bg-brand-bg/50 border border-brand-border rounded-xl px-4 py-2 text-xs font-mono focus:border-brand-primary outline-none"
             />
             <Search className="w-4 h-4 text-brand-text-dim absolute right-3 top-2.5" />
           </div>
-          <button
-            type="button"
-            aria-pressed={shortlistOnly}
-            onClick={() => onToggleShortlist(!shortlistOnly)}
-            className="rounded-xl border border-brand-primary/30 px-3 py-2 text-xs font-mono text-brand-primary"
-          >
-            {shortlistOnly ? 'Show all ranked stocks' : 'Show shortlist only'}
-          </button>
           <button
             type="button"
             aria-pressed={highReliabilityOnly}
@@ -158,6 +154,11 @@ export function ScreenerGrid({
         </div>
       </div>
 
+      <ShortlistEvidence lastUpdated={lastUpdated} />
+      {!loading && totalSignalCount > 0 && (
+        <ShortlistFilters {...shortlist} totalSignalCount={totalSignalCount} />
+      )}
+
       {error && (
         <div className="mb-6 flex items-center gap-3 rounded-2xl border border-brand-rose/20 bg-brand-rose/5 px-4 py-4">
           <AlertTriangle className="h-4 w-4 text-brand-rose" />
@@ -177,7 +178,7 @@ export function ScreenerGrid({
       ) : isEmptySearch ? (
         <div className="text-center p-20 border border-dashed border-brand-border rounded-2xl">
            <Search className="h-8 w-8 mx-auto text-brand-text-dim mb-4" />
-           <p>{searchTerm.trim() ? `No matches found for "${searchTerm}".` : highReliabilityOnly ? 'No fresh high-reliability signals.' : 'No shortlist candidates.'}</p>
+           <p>{searchTerm.trim() ? `No matches found for "${searchTerm}".` : highReliabilityOnly ? 'No fresh high-reliability signals.' : `No ${shortlist.selected} matches.`}</p>
         </div>
       ) : (
         <div className="premium-glass-card rounded-2xl overflow-hidden border border-brand-border/50">
@@ -220,8 +221,8 @@ export function ScreenerGrid({
               <tbody className="text-sm font-mono divide-y divide-brand-border/30">
                 <AnimatePresence>
                   {sortedSignals.map((sig, idx) => {
-                    const ret3 = sig.raw?.ret_3m
-                    const ret6 = sig.raw?.ret_6m
+                    const ret3 = returnFraction(sig.raw.ret_3m)
+                    const ret6 = returnFraction(sig.raw.ret_6m)
                     const fScore = (sig.raw?.f_score as number) ?? '-'
                     const marketCap = Number(sig.raw?.market_cap_cr ?? 0)
                     const roe = Number(sig.raw?.avg_roe_5y ?? 0)
@@ -240,10 +241,24 @@ export function ScreenerGrid({
                         <td className="p-4 text-brand-text truncate max-w-[200px]" title={sig.name}>{sig.name}</td>
                         <td className="p-4 text-brand-text-dim text-xs">{sig.sector}</td>
                         <td className="p-4 text-xs" title={[sig.freshnessReason, ...(sig.pickReasons ?? [])].join(' · ')}>
-                          <div>{sig.action}</div>
+                          <div className="text-[10px] text-brand-text-dim">Model · {sig.action}</div>
                           {sig.pickStatus && <div className="text-brand-accent">
-                            {sig.pickStatus === 'READY' ? 'Screen passed' : sig.pickStatus === 'WATCH' ? 'Research candidate' : 'Outside screen'}
+                            {sig.pickStatus === 'OUTSIDE_SCREEN' ? 'Outside screen' : sig.pickStatus}
                             {sig.pickScore != null && ` · ${sig.pickScore.toFixed(1)}`}
+                          </div>}
+                          {sig.pickStatus === 'WATCH' && !!sig.raw.remaining_checks?.length && (
+                            <div className="text-[10px] text-brand-text">Pending checks · {pendingChecks(sig.raw)}</div>
+                          )}
+                          {sig.raw.entry_setup && sig.pickStatus !== 'OUTSIDE_SCREEN' && <div className="text-[10px] text-brand-text-dim">
+                            {ENTRY_SETUP_LABELS[sig.raw.entry_setup]}{sig.raw.volume_ratio_20d != null && ` · ${sig.raw.volume_ratio_20d.toFixed(2)}× vol`}
+                          </div>}
+                          {sig.pickStatus && sig.pickStatus !== 'OUTSIDE_SCREEN' && <div className="text-[10px] text-brand-text-dim">
+                            {sig.raw.leadership_score == null ? 'Leadership unavailable' : `Leadership ${sig.raw.leadership_score.toFixed(1)} · ${sig.raw.leadership_ok ? 'Confirmed' : 'Pending'}`}
+                          </div>}
+                          {sig.pickStatus && sig.pickStatus !== 'OUTSIDE_SCREEN' && <div className="text-[10px] text-brand-text-dim">
+                            {sig.raw.setup_reward_risk == null || sig.raw.setup_downside_pct == null
+                              ? 'Risk unavailable'
+                              : `Breakout ${sig.raw.setup_reward_risk.toFixed(2)}× risk · ${sig.raw.setup_downside_pct.toFixed(2)}% downside · ${sig.raw.setup_risk_ok ? 'Pass' : 'Review'}`}
                           </div>}
                           <div className={sig.buyEligible ? 'text-brand-text-dim' : 'text-brand-rose'}>
                             {sig.freshnessStatus}{sig.freshnessAgeDays != null ? ` · ${sig.freshnessAgeDays}d` : ''}

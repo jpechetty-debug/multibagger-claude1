@@ -10,6 +10,7 @@ import {
 } from 'react'
 import { Header } from './components/layout/Header'
 import { Routes, Route } from 'react-router-dom'
+import type { ShortlistFilter } from './components/signals/ShortlistFilters'
 import { SignalGrid } from './components/signals/SignalGrid'
 import { ScreenerGrid } from './components/signals/ScreenerGrid'
 import { SwingTradeGrid } from './components/signals/SwingTradeGrid'
@@ -52,7 +53,7 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('')
   const [lastUpdated, setLastUpdated] = useState<string | null>(null)
   const [highReliabilityOnly, setHighReliabilityOnly] = useState(false)
-  const [shortlistOnly, setShortlistOnly] = useState(true)
+  const [selectedStatus, setSelectedStatus] = useState<ShortlistFilter | null>(null)
 
   const deferredSearchTerm = useDeferredValue(searchTerm)
   const normalizedSearchTerm = deferredSearchTerm.trim().toLowerCase()
@@ -116,7 +117,7 @@ export default function App() {
     .sort((a, b) => (a.pickRank ?? Infinity) - (b.pickRank ?? Infinity) || b.score - a.score)
     .slice(0, TOP_N)
 
-  const filteredSignals = top150.filter((signal) => {
+  const matches = top150.filter((signal) => {
     const matchesSearch = normalizedSearchTerm
       ? signal.symbol.toLowerCase().includes(normalizedSearchTerm) ||
         signal.name.toLowerCase().includes(normalizedSearchTerm) ||
@@ -125,9 +126,16 @@ export default function App() {
 
     const matchesReliability = highReliabilityOnly ? signal.dataQuality >= 90 && signal.freshnessStatus === 'FRESH' : true
 
-    const matchesShortlist = !shortlistOnly || signal.pickStatus == null || signal.pickStatus !== 'OUTSIDE_SCREEN'
-    return matchesSearch && matchesReliability && matchesShortlist
+    return matchesSearch && matchesReliability
   })
+  const counts = {
+    READY: matches.filter(signal => signal.pickStatus === 'READY').length,
+    WATCH: matches.filter(signal => signal.pickStatus === 'WATCH').length,
+    ALL: matches.length,
+  }
+  const selected = selectedStatus ?? (counts.READY ? 'READY' : counts.WATCH ? 'WATCH' : 'ALL')
+  const filteredSignals = selected === 'ALL' ? matches : matches.filter(signal => signal.pickStatus === selected)
+  const shortlist = { selected, counts, onSelect: setSelectedStatus }
 
   return (
     <div className="min-h-screen bg-brand-bg text-brand-text font-sans selection:bg-brand-primary/30 selection:text-brand-primary grainy">
@@ -162,8 +170,7 @@ export default function App() {
                 onSearch={setSearchTerm}
                 highReliabilityOnly={highReliabilityOnly}
                 onToggleReliability={setHighReliabilityOnly}
-                shortlistOnly={shortlistOnly}
-                onToggleShortlist={setShortlistOnly}
+                shortlist={shortlist}
               />
             )}
             {activeTab === 'Screener' && (
@@ -179,8 +186,7 @@ export default function App() {
                 onSearch={setSearchTerm}
                 highReliabilityOnly={highReliabilityOnly}
                 onToggleReliability={setHighReliabilityOnly}
-                shortlistOnly={shortlistOnly}
-                onToggleShortlist={setShortlistOnly}
+                shortlist={shortlist}
               />
             )}
             {activeTab === 'Swing Trades' && (

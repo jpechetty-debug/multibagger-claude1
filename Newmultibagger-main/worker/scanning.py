@@ -137,7 +137,10 @@ async def scan_stock(symbol: str, regime: str, version: str, manager) -> dict:
 
     stock = await get_stock_data(symbol, dm=manager, include_quarterly=False)
     if not stock or stock.get("_fetch_error"):
-        return {"symbol": symbol, "error": (stock or {}).get("_fetch_error") or "No data available"}
+        reason = (stock or {}).get("_fetch_error") or "No data available"
+        if reason == "fetch_exception" and stock.get("_fetch_error_detail"):
+            reason = f"{reason}: {stock['_fetch_error_detail']}"
+        return {"symbol": symbol, "error": reason}
     result = await asyncio.to_thread(_score_payload, symbol, stock, regime, version)
     if not stock.get("Pledge_Source") and hasattr(manager, "async_fetch_pledge"):
         from modules.field_names import FIELD_MAPPING
@@ -237,23 +240,39 @@ def finalize_scan(results: list[dict], job_id: str, regime: str, total: int) -> 
         raise
 
 
-def run_full_scan_local(job_id: str, regime: str | None = None):
+def run_full_scan_local(job_id: str, regime: str | None = None, *, refresh_targets: list[str] | None = None):
     """The local task bus runs this blocking coordinator on its own thread."""
     from modules.data_layer.data_service import DataManager
     from monitoring.metrics import set_regime, timed_scan
 
     symbols, chosen, version = scan_plan(regime)
+    if refresh_targets is not None:
+        active = set(symbols)
+        symbols = [symbol for symbol in refresh_targets if symbol in active]
+        if not symbols:
+            raise ValueError("No active refresh targets")
     jobs.set_scan_plan(job_id, len(symbols), chosen)
     set_regime(chosen)
     concurrency = max(1, int(os.getenv("LOCAL_SCAN_CONCURRENCY", "4")))
+    if refresh_targets is not None:
+        concurrency = min(concurrency, 2)
     prepare_market_data()
 
     async def collect():
         results = []
         async with DataManager(max_concurrency=concurrency) as manager:
+            if refresh_targets is not None:
+                manager.force_fundamental_refresh = True
+
             async def process(symbol):
                 try:
                     result = await scan_stock(symbol, chosen, version, manager)
+                    if refresh_targets is not None and "error" not in result:
+                        from worker.auto_refresh import verify_refresh
+
+                        if result.get("symbol") != symbol or result.get("Symbol") != symbol:
+                            raise ValueError("Refresh provider returned another symbol")
+                        await asyncio.to_thread(verify_refresh, result)
                 except Exception as exc:
                     result = {"symbol": symbol, "error": str(exc) or type(exc).__name__}
                 record_outcome(job_id, result)

@@ -11,7 +11,42 @@ from contextlib import closing
 from pathlib import Path
 
 
-def reconcile(source: Path, destination: Path) -> dict[str, int]:
+def _restore_verified_matches(review: sqlite3.Connection, prior: Path) -> None:
+    """Reuse dated evidence only for unchanged legacy observations."""
+    review.execute("ATTACH DATABASE ? AS prior", (prior.resolve(strict=True).as_uri() + "?mode=ro",))
+    columns = [r[1] for r in review.execute("PRAGMA prior.table_info(fundamentals_pit)")]
+    if not columns or not all(name.isidentifier() for name in columns):
+        raise ValueError("Unexpected prior PIT schema")
+    same_inputs = " AND ".join(
+        f'p."{name}" IS original."{name}"' for name in columns
+    )
+    review.execute(f"""
+        WITH confirmed AS MATERIALIZED (
+            SELECT p.symbol, p.as_of_date, a.candidate_as_of_date, a.matched_source_date
+            FROM prior.pit_reconciliation_audit a
+            JOIN prior.fundamentals_pit original
+              ON a.symbol = original.symbol AND a.original_as_of_date = original.as_of_date
+            JOIN fundamentals_pit p
+              ON p.symbol = original.symbol AND p.as_of_date = original.as_of_date
+            JOIN prior.fundamentals_pit_reconciled r
+              ON r.symbol = a.symbol AND r.as_of_date = a.candidate_as_of_date
+             AND r.source_as_of_date = a.matched_source_date
+            WHERE a.status IN ('verified_current_match', 'verified_prior_match')
+              AND a.candidate_as_of_date = DATE(p.source_updated_at)
+              AND DATE(a.matched_source_date, '+0 days') = a.matched_source_date
+              AND a.matched_source_date <= a.candidate_as_of_date
+              AND {same_inputs}
+        )
+        UPDATE pit_reconciliation_audit AS audit
+        SET status = 'verified_prior_match', matched_source_date = confirmed.matched_source_date
+        FROM confirmed
+        WHERE audit.status = 'source_unverified' AND confirmed.symbol = audit.symbol
+          AND confirmed.as_of_date = audit.original_as_of_date
+          AND confirmed.candidate_as_of_date = audit.capture_date
+    """)
+
+
+def reconcile(source: Path, destination: Path, *, prior_review: Path | None = None) -> dict[str, int]:
     source = source.resolve(strict=True)
     destination = destination.resolve()
     # Exclusive creation also protects a concurrent invocation.
@@ -19,7 +54,7 @@ def reconcile(source: Path, destination: Path) -> dict[str, int]:
 
     with (
         closing(sqlite3.connect(f"{source.as_uri()}?mode=ro", uri=True)) as origin,
-        closing(sqlite3.connect(destination)) as review,
+        closing(sqlite3.connect(destination.as_uri(), uri=True)) as review,
     ):
         origin.backup(review)
         with review:
@@ -56,6 +91,8 @@ def reconcile(source: Path, destination: Path) -> dict[str, int]:
                  AND DATETIME(m.updated_at) = DATETIME(p.source_updated_at)
                  AND m.price = p.price AND m.score = p.score
             """)
+            if prior_review is not None:
+                _restore_verified_matches(review, prior_review)
             review.execute("""
                 CREATE TABLE fundamentals_pit_reconciled AS
                 SELECT * FROM fundamentals_pit WHERE 0
@@ -75,14 +112,14 @@ def reconcile(source: Path, destination: Path) -> dict[str, int]:
                 FROM fundamentals_pit p
                 JOIN pit_reconciliation_audit a
                   ON p.symbol = a.symbol AND p.as_of_date = a.original_as_of_date
-                WHERE a.status IN ('already_validated', 'verified_current_match')
+                WHERE a.status IN ('already_validated', 'verified_current_match', 'verified_prior_match')
             """)
             # Ambiguous multiple observations for the same day must be
             # investigated rather than collapsed by an arbitrary row order.
             review.execute("""
                 UPDATE pit_reconciliation_audit
                 SET status = 'ambiguous_capture_day'
-                WHERE status IN ('already_validated', 'verified_current_match')
+                WHERE status IN ('already_validated', 'verified_current_match', 'verified_prior_match')
                   AND (symbol, candidate_as_of_date) IN (
                       SELECT symbol, as_of_date FROM fundamentals_pit_reconciled
                       GROUP BY symbol, as_of_date HAVING COUNT(*) > 1
@@ -108,6 +145,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--prior-review", type=Path, help="Earlier review with verified legacy capture dates")
     args = parser.parse_args()
-    for status, count in reconcile(args.source, args.destination).items():
+    for status, count in reconcile(args.source, args.destination, prior_review=args.prior_review).items():
         print(f"{status}: {count}")

@@ -87,6 +87,10 @@ async def test_full_scoring_pipeline_e2e(monkeypatch):
     assert stock_data["Avg_Volume_10D"] == 1_000_000
     assert stock_data["History_Bars_1Y"] == 252
     assert stock_data["Last_Price_Date"]
+    assert stock_data["SMA_20"] > stock_data["SMA_50"] > stock_data["SMA_200"]
+    assert stock_data["SMA_50_Change_20D%"] > 0
+    assert stock_data["Volume_Ratio_20D"] == 1.0
+    assert stock_data["Previous_Close"] < stock_data["Price"]
     observed = await mock_dm.async_fetch_fundamentals(symbol)
     quarter = pd.Timestamp(observed["Quarter_End"]).date()
     lag = 60 if quarter.month == 3 else 45

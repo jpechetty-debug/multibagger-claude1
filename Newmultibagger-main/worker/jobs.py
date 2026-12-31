@@ -85,14 +85,23 @@ def heartbeat(owner: str):
 
 
 def create_job(task_id: str, name: str, mode: str, kind: str = "task",
-               owner: str | None = None) -> tuple[str, bool]:
+               owner: str | None = None, *, manual: bool = False) -> tuple[str, bool]:
     """Reserve one ID, coalescing concurrent full-universe scan requests."""
     with _connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
         _expire(conn)
-        if kind == "scan":
+        if kind == "coverage" and not manual:
+            from worker.auto_refresh import interval_seconds
+
+            recent = conn.execute("""
+                SELECT task_id FROM jobs WHERE kind='coverage' AND created_at > ?
+                ORDER BY created_at DESC LIMIT 1
+            """, (time.time() - interval_seconds(),)).fetchone()
+            if recent:
+                return recent["task_id"], False
+        if kind in {"coverage", "scan"}:
             existing = conn.execute("""
-                SELECT task_id FROM jobs WHERE kind='scan'
+                SELECT task_id FROM jobs WHERE kind IN ('scan','coverage')
                 AND status IN ('queued','running','finalizing') ORDER BY created_at LIMIT 1
             """).fetchone()
             if existing:
@@ -204,4 +213,40 @@ def latest_scan_job() -> dict | None:
         row = conn.execute(
             "SELECT task_id FROM jobs WHERE kind='scan' ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
+    return get_job(row["task_id"]) if row else None
+
+
+def coverage_attempts(since: float, *, new_close: float | None = None) -> set[str]:
+    """Cool failed requests for the full interval. A new close supersedes earlier successes."""
+    with _connection() as conn:
+        return {r[0] for r in conn.execute("""
+            SELECT item.symbol FROM job_items item JOIN jobs j ON j.task_id=item.task_id
+            WHERE j.kind='coverage' AND j.created_at >= ?
+              AND (item.successful=0 OR j.status IN ('completed','partial'))
+            GROUP BY item.symbol
+            HAVING MAX(j.created_at) >= ?
+                OR COALESCE(MAX(CASE WHEN item.successful=0 THEN j.created_at END), -1)
+                   >= COALESCE(MAX(CASE WHEN item.successful=1 THEN j.created_at END), -1)
+        """, (since, since if new_close is None else new_close))}
+
+
+def claim_shortlist_refresh(*, cooldown: int = 1800) -> bool:
+    """Throttle automatic price downloads across API processes and scheduled workers."""
+    with _connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("CREATE TABLE IF NOT EXISTS replay_refresh (id INTEGER PRIMARY KEY, attempted REAL NOT NULL)")
+        now = time.time()
+        reserved = conn.execute("""
+            INSERT INTO replay_refresh(id, attempted) VALUES(1, ?)
+            ON CONFLICT(id) DO UPDATE SET attempted=excluded.attempted
+            WHERE replay_refresh.attempted <= ?
+        """, (now, now - cooldown))
+        return reserved.rowcount == 1
+
+
+def last_coverage_job() -> dict | None:
+    if not Path(os.getenv("TASK_JOBS_DB", str(_DEFAULT_DB))).is_file():
+        return None
+    with _connection() as conn:
+        row = conn.execute("SELECT task_id FROM jobs WHERE kind='coverage' ORDER BY created_at DESC LIMIT 1").fetchone()
     return get_job(row["task_id"]) if row else None

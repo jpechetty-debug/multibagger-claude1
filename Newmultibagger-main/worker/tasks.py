@@ -105,6 +105,15 @@ def fail_full_scan(job_id: str):
     jobs.finish_job(job_id, error="A distributed scan task failed before finalization")
 
 
+@app.task(name="worker.tasks.refresh_coverage")
+def refresh_coverage(job_id: str):
+    from worker import jobs
+    from worker.auto_refresh import run_coverage_batch
+
+    if jobs.start_job(job_id):
+        return run_coverage_batch(job_id)
+
+
 @app.task(bind=True, name="worker.tasks.run_full_scan")
 @celery_task_timer("run_full_scan")
 def run_full_scan(self, job_id: str | None = None, regime: str | None = None):

@@ -39,14 +39,14 @@ def _price_observations(df, when, prices, tolerance_days):
         return out
     quotes = prices[["symbol", "date", "close"]].copy()
     quotes["key"] = quotes["symbol"].map(_clean_symbol)
-    quotes["date"] = pd.to_datetime(quotes["date"], errors="coerce").dt.normalize()
+    quotes["date"] = pd.to_datetime(quotes["date"], errors="coerce").dt.normalize().astype("datetime64[ns]")
     quotes["close"] = pd.to_numeric(quotes["close"], errors="coerce")
     quotes = quotes[quotes["key"].ne("") & np.isfinite(quotes["close"]) & quotes["close"].gt(0)]
     quotes = quotes.dropna(subset=["date"]).drop_duplicates(["key", "date", "close"])
     # Conflicting prices for the same exchange and date are ambiguous.
     quotes = quotes.drop_duplicates(["key", "date"], keep=False)
     left = pd.DataFrame({"key": df["symbol"].map(_clean_symbol).to_numpy(),
-                         "when": pd.to_datetime(when, errors="coerce").to_numpy(),
+                         "when": pd.to_datetime(when, errors="coerce").to_numpy(dtype="datetime64[ns]"),
                          "row": range(len(df))})
     left = left[left["key"].ne("")].dropna(subset=["when"]).sort_values("when")
     if left.empty or quotes.empty:
@@ -83,14 +83,16 @@ def fetch_entry_prices_db(df: pd.DataFrame) -> pd.Series:
     return pd.Series(entry["close"].to_numpy(), index=df.index, dtype=float)
 
 
-def build_training_targets(df: pd.DataFrame, horizon_months: int = 3) -> pd.DataFrame:
+def build_training_targets(df: pd.DataFrame, horizon_months: int = 3, *,
+                           prices: pd.DataFrame | None = None) -> pd.DataFrame:
     """Attach actual entry/exit dates and adjusted forward returns to eligible snapshots."""
     from modules.data_layer.price_history import load_closes
 
     if horizon_months <= 0:
         raise ValueError("horizon_months must be positive")
     out = df.copy().reset_index(drop=True)
-    prices = load_closes()
+    if prices is None:
+        prices = load_closes()
     entry, exit = _label_prices(out, horizon_months, prices)
     out["entry_price"], out["entry_date"] = entry["close"], entry["date"]
     out["forward_price"], out["label_end_date"] = exit["close"], exit["date"]
@@ -102,6 +104,10 @@ def build_training_targets(df: pd.DataFrame, horizon_months: int = 3) -> pd.Data
         value = getattr(pd.to_datetime(values, errors="coerce"), method)()
         return value.strftime("%Y-%m-%d") if pd.notna(value) else None
 
+    cutoff = pd.to_datetime(prices["date"], errors="coerce").max()
+    captures = pd.to_datetime(df["as_of_date"], errors="coerce").reset_index(drop=True)
+    entry_deadline = captures + pd.Timedelta(days=1 + ENTRY_TOLERANCE_DAYS)
+    due = entry["date"] + pd.DateOffset(months=horizon_months)
     out.attrs["coverage"] = {
         "first_snapshot": date_bound(df["as_of_date"], "min"),
         "last_snapshot": date_bound(df["as_of_date"], "max"),
@@ -109,9 +115,45 @@ def build_training_targets(df: pd.DataFrame, horizon_months: int = 3) -> pd.Data
         "last_price_session": date_bound(prices["date"], "max"),
         "missing_entry": int(entry["close"].isna().sum()),
         "missing_exit_after_entry": int((entry["close"].notna() & exit["close"].isna()).sum()),
+        "entry_window_open": int((entry["close"].isna() & entry_deadline.gt(cutoff)).sum()),
+        "entry_window_elapsed": int((entry["close"].isna() & entry_deadline.le(cutoff)).sum()),
+        "earliest_exit_due": date_bound(due, "min"),
+        "pending_horizon": int((due.gt(cutoff) & exit["close"].isna()).sum()),
     }
     _log.info("Training targets built", rows=len(out), eligible=len(df), horizon=f"{horizon_months}M")
     return out
+
+
+def _screen_snapshots(pit: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Apply evidence checks at capture time, before computing peer features."""
+    from config import MAX_FUNDAMENTAL_AGE_DAYS
+
+    exclusions = {}
+    available = pd.to_datetime(pit["as_of_date"])
+    source = pd.to_datetime(pit.get("source_as_of_date", pd.Series(pd.NaT, index=pit.index)), errors="coerce")
+    checks = {
+        "missing_or_future_source": source.isna() | source.gt(available),
+        "expired_source": (available - source).dt.days.gt(MAX_FUNDAMENTAL_AGE_DAYS),
+    }
+    if "report_date" in pit:
+        report = pd.to_datetime(pit["report_date"], errors="coerce")
+        checks["invalid_report"] = pit["report_date"].notna() & (
+            report.isna() | report.gt(source) | (available - report).dt.days.gt(135)
+        )
+    if "price_history_source" in pit:
+        checks["sparse_history"] = pit["price_history_source"].eq("nse_bhavcopy_sparse")
+    if "last_price_date" in pit:
+        quote = pd.to_datetime(pit["last_price_date"], errors="coerce")
+        checks["invalid_quote_date"] = pit["last_price_date"].notna() & ~(
+            (available - quote).dt.days.between(0, 7)
+        )
+    price = pd.to_numeric(pit["price"], errors="coerce")
+    checks["invalid_price"] = ~np.isfinite(price) | price.le(0)
+    keep = pd.Series(True, index=pit.index)
+    for reason, rejected in checks.items():
+        exclusions[reason] = int((keep & rejected).sum())
+        keep &= ~rejected
+    return pit.loc[keep].copy(), exclusions
 
 
 def load_pit_with_features(db_name: str = "stocks.db", *, reconciled: bool = False) -> pd.DataFrame:
@@ -151,17 +193,27 @@ def load_pit_with_features(db_name: str = "stocks.db", *, reconciled: bool = Fal
             matches["source_as_of_date"] = matches.pop("verified_source_date")
             pit = pd.concat([validated, matches], ignore_index=True)
 
+    verified_count = len(pit)
     pit = prepare_pit_history(pit)
     if not pit.empty:
         pit["symbol"] = pit["symbol"].map(_clean_symbol)
         pit = pit[pit["symbol"].ne("")].drop_duplicates(["symbol", "as_of_date"], keep=False)
+    unique_count = len(pit)
+    pit, excluded = _screen_snapshots(pit)
     pit = pit.sort_values(["as_of_date", "symbol"], kind="stable").reset_index(drop=True)
     pit["as_of_date"] = pd.to_datetime(pit["as_of_date"], errors="coerce")
     pit = pit.rename(columns={"price": "pit_price"})
     if "snapshot_date" not in pit:
         pit["snapshot_date"] = pd.Series(dtype="datetime64[ns]")
     features = compute_features_batch(pit)
-    result = pd.concat([pit[["symbol", "as_of_date", "snapshot_date", "pit_price"]], features], axis=1)
+    evidence = ["symbol", "as_of_date", "snapshot_date", "pit_price", "source_as_of_date",
+                "report_date", "batch_id", "last_price_date", "price_history_source"]
+    result = pd.concat([pit.reindex(columns=evidence), features], axis=1)
+    result.attrs["snapshot_exclusions"] = {
+        "unverified": raw_count - verified_count,
+        "invalid_capture_or_duplicate": verified_count - unique_count,
+        **excluded,
+    }
     result.attrs["source_rows"] = raw_count
     result.attrs["eligible_rows"] = len(result)
     return result

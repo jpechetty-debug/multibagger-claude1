@@ -199,6 +199,47 @@ def get_sma_200(close):
         return None
 
 
+def calculate_entry_features(history: pd.DataFrame) -> dict:
+    """Measured daily entry evidence with complete windows and prior-session comparisons."""
+    evidence = dict.fromkeys(("SMA_20", "SMA_50", "SMA_200", "SMA_50_Change_20D%",
+                             "Prior_High_20D", "Prior_Low_5D", "Volume_Ratio_20D", "Previous_Close"))
+    if history.empty or "Close" not in history or history.attrs.get("is_mock"):
+        return evidence
+
+    def window(column, length, omit_latest=False, allow_zero=False):
+        if column not in history:
+            return None
+        series = pd.to_numeric(history[column], errors="coerce")
+        values = (series.iloc[:-1] if omit_latest else series).tail(length)
+        if len(values) != length or not np.isfinite(values).all():
+            return None
+        if (values < 0).any() or (not allow_zero and (values == 0).any()):
+            return None
+        return values
+
+    for length in (20, 50, 200):
+        values = window("Close", length)
+        if values is not None:
+            evidence[f"SMA_{length}"] = float(values.mean())
+    closes = window("Close", 70)
+    if closes is not None:
+        evidence["SMA_50_Change_20D%"] = float((closes.tail(50).mean() / closes.head(50).mean() - 1) * 100)
+    prior_high = window("High", 20, omit_latest=True)
+    if prior_high is not None:
+        evidence["Prior_High_20D"] = float(prior_high.max())
+    prior_low = window("Low", 5, omit_latest=True)
+    if prior_low is not None:
+        evidence["Prior_Low_5D"] = float(prior_low.min())
+    previous = window("Close", 1, omit_latest=True)
+    if previous is not None:
+        evidence["Previous_Close"] = float(previous.iloc[-1])
+    prior_volume = window("Volume", 20, omit_latest=True, allow_zero=True)
+    today_volume = window("Volume", 1, allow_zero=True)
+    if prior_volume is not None and today_volume is not None and prior_volume.mean() > 0:
+        evidence["Volume_Ratio_20D"] = float(today_volume.iloc[-1] / prior_volume.mean())
+    return evidence
+
+
 def calculate_momentum_features(df):
     """
     Calculates momentum and volume breakout features for ML ranking.

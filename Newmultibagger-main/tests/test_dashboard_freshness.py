@@ -42,6 +42,19 @@ def test_invalid_provenance_has_unknown_age_and_blocks_buy(source, capture, reas
     assert result["signal_action"] == "WATCH"
 
 
+def test_sparse_quotes_preserve_fundamental_coverage_and_block_buy():
+    record = {"score": 99, "price": 100, "as_of_date": TODAY.isoformat(),
+              "price_history_source": "nse_bhavcopy_sparse"}
+    with sqlite3.connect(":memory:") as conn:
+        conn.execute("CREATE TABLE multibaggers AS SELECT 'ABC.NS' AS symbol, :score AS score, :price AS price, "
+                     ":as_of_date AS as_of_date, :as_of_date AS updated_at, :price_history_source AS price_history_source",
+                     record)
+        row = freshness._read_active_records(conn, ["ABC.NS"])["ABC.NS"]
+    evidence = freshness.assess_stock_freshness(row, reference_date=TODAY)
+    assert evidence.complete and not evidence.buy_eligible
+    assert freshness.stock_signal_fields(row, reference_date=TODAY)["signal_action"] == "WATCH"
+
+
 def test_historical_action_uses_source_date_at_requested_decision():
     record = {"score": 95, "price": 100, "batch_id": "validated",
               "as_of_date": "2026-12-19", "source_as_of_date": "2026-08-15",
@@ -87,10 +100,12 @@ def test_coverage_and_stock_api_agree_with_active_universe(tmp_path, monkeypatch
     assert report["universe_version"] == quality["universe_version"]
     assert report["universe_counts"]["total"] == 6
     assert report["universe_counts"]["buy_eligible"] == 2
+    assert set(freshness.refresh_candidates()) == {"OLD.NS", "BAD.NS", "UNKNOWN.NS", "MISSING.NS"}
     assert report["latest_as_of_date"] == "2026-12-18"
     response = client.get("/api/stocks")
     assert response.status_code == 200
     records = {row["symbol"]: row for row in response.json()}
+    assert "OUTSIDE.NS" not in records
     assert records["FRESH.NS"]["buy_eligible"] is True
     assert records["FRESH.NS"]["signal_action"] == "WATCH"
     assert records["FRESH.NS"]["pick_status"] == "OUTSIDE_SCREEN"

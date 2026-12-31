@@ -126,3 +126,29 @@ async def test_fetch_fundamentals_returns_error_when_all_providers_fail(manager)
     assert data["symbol"] == "RELIANCE.NS"
     assert data["error"] == "All providers failed"
     assert data["source"] == "fallback_failed"
+
+
+@pytest.mark.asyncio
+async def test_history_resolves_bse_quote_id_without_changing_exchange(monkeypatch):
+    import pandas as pd
+
+    from modules import symbol_utils
+    from modules.adapters import bhavcopy_history
+    from modules.data_layer import data_service
+
+    symbols = []
+
+    class Quotes:
+        def __init__(self, symbol):
+            symbols.append(symbol)
+
+        def history(self, period):
+            return pd.DataFrame({"Close": [100, 102]})
+
+    monkeypatch.setattr(symbol_utils, "BSE_QUOTE_SYMBOLS", {"500123.BO": "CHECK.BO"})
+    monkeypatch.setattr(bhavcopy_history, "get_history", lambda *args: pd.DataFrame())
+    monkeypatch.setattr(data_service.yf, "Ticker", Quotes)
+    async with DataManager(max_concurrency=1) as manager:
+        assert not (await manager.async_fetch_history("500123.BO")).empty
+        assert not (await manager.async_fetch_history("CHECK.NS")).empty
+    assert symbols == ["CHECK.BO", "CHECK.NS"]

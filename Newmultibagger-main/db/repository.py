@@ -122,6 +122,17 @@ _QUARTERLY_COLUMNS = {
     "quarterly_operating_margin_year_ago": "REAL", "margin_expansion_slope": "REAL",
 }
 
+_ENTRY_COLUMNS = ("sma_20", "sma_50", "sma_200", "sma_50_change_20d", "prior_high_20d",
+                  "prior_low_5d", "volume_ratio_20d", "previous_close")
+
+
+# Inputs used by the current shortlist that legacy snapshots did not retain.
+_SHORTLIST_COLUMNS = {
+    "rating": "TEXT", "sales_growth": "REAL", "roe": "REAL", "peg_ratio": "REAL",
+    "data_confidence": "REAL", "data_quality_flags": "TEXT", "technical_signal": "TEXT",
+    "atr": "REAL", "rsi": "REAL", "screen_version": "INTEGER",
+}
+
 
 def _ensure_fundamentals_pit_table(conn):
     conn.execute(
@@ -168,6 +179,16 @@ def _ensure_fundamentals_pit_table(conn):
     _ensure_column(conn, "fundamentals_pit", "batch_id", "TEXT")
     for field, kind in _QUARTERLY_COLUMNS.items():
         _ensure_column(conn, "fundamentals_pit", field, kind)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS shortlist_universe (
+            capture_day DATE PRIMARY KEY,
+            sectors_json TEXT NOT NULL
+        )
+    """)
+    for field, kind in _SHORTLIST_COLUMNS.items():
+        _ensure_column(conn, "fundamentals_pit", field, kind)
+    for field in _ENTRY_COLUMNS:
+        _ensure_column(conn, "fundamentals_pit", field, "REAL")
     for field, kind in (("pledge_pct", "REAL"), ("pledge_report_date", "DATE"),
                         ("pledge_published_date", "DATE"), ("pledge_source", "TEXT"),
                         ("last_price_date", "DATE"), ("price_history_source", "TEXT"),
@@ -249,6 +270,8 @@ def _ensure_runtime_schema():
             _ensure_column(conn, "multibaggers", "quarter_end", "DATE")
             for field, kind in _QUARTERLY_COLUMNS.items():
                 _ensure_column(conn, "multibaggers", field, kind)
+            for field in _ENTRY_COLUMNS:
+                _ensure_column(conn, "multibaggers", field, "REAL")
             # 52W Range columns
             _ensure_column(conn, "multibaggers", "high_52w", "REAL")
             _ensure_column(conn, "multibaggers", "low_52w", "REAL")
@@ -315,6 +338,8 @@ _PIT_FIELDS = (
     "pledge_pct", "pledge_report_date", "pledge_published_date", "pledge_source",
     "last_price_date", "price_history_source", "avg_volume_10d", "history_bars_1y", "rs_rating",
     *_QUARTERLY_COLUMNS,
+    *_ENTRY_COLUMNS,
+    *_SHORTLIST_COLUMNS,
 )
 _PIT_METRICS = (
     "score", "sales_cagr_5y", "avg_roe_5y", "pe_ratio", "debt_equity",
@@ -373,6 +398,7 @@ def _prepare_snapshot(df_db, batch_id, *, observed_at=None):
                 raise ValueError(f"{symbol}: quarterly source date is inconsistent with the report and observation")
             row["quarterly_as_of_date"] = quarterly_as_of
         row.update(
+            screen_version=12 if observed_at is not None else None,
             as_of_date=decision_date,
             source_as_of_date=row.get("source_as_of_date", source_date),
             report_date=report_date,
@@ -381,7 +407,7 @@ def _prepare_snapshot(df_db, batch_id, *, observed_at=None):
         )
         for field in _PIT_FIELDS:
             if field not in {
-                "symbol", "sector", "as_of_date", "source_updated_at",
+                "symbol", "sector", "as_of_date", "source_updated_at", "rating", "technical_signal", "data_quality_flags",
                 "source_as_of_date", "report_date", "batch_id",
                 "pledge_report_date", "pledge_published_date", "pledge_source",
                 "last_price_date", "price_history_source",
@@ -997,6 +1023,14 @@ def save_multibaggers(df, *, replace_existing: bool = False):
         "Last_Price_Date",
         "Price_History_Source",
         "History_Bars_1Y",
+        "SMA_20",
+        "SMA_50",
+        "SMA_200",
+        "SMA_50_Change_20D%",
+        "Prior_High_20D",
+        "Prior_Low_5D",
+        "Volume_Ratio_20D",
+        "Previous_Close",
         "Vol_Breakout",
         "Dist_From_52W_High",
         "Revenue_CAGR_3Y",
@@ -1111,6 +1145,12 @@ def save_multibaggers(df, *, replace_existing: bool = False):
                 )
 
             _persist_snapshot(conn_write, records, metrics, batch_id)
+            # Freeze the peer set at decision time, including partial scans and removals.
+            peers = dict(conn_write.execute("SELECT symbol, sector FROM multibaggers"))
+            conn_write.execute(
+                "INSERT OR REPLACE INTO shortlist_universe (capture_day, sectors_json) VALUES (?, ?)",
+                (capture_day, json.dumps(peers, sort_keys=True)),
+            )
 
     _run_sqlite_write_with_retry(_write_all, "save_multibaggers")
     sync_pending_pit()

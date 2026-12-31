@@ -212,14 +212,56 @@ def _find_gap_dates(panel: pd.DataFrame) -> frozenset[pd.Timestamp]:
     return frozenset(share[share > MARKET_WIDE_GAP_SHARE].index)
 
 
-def _back_adjust(df: pd.DataFrame, ignore_dates: frozenset = frozenset()) -> pd.DataFrame:
-    """Scale prices before each split/bonus ex-date so the series is continuous."""
-    ratio = df["PrevClose"] / df["Close"].shift(1)
+def _adjustment_factor(close, previous, ignore_dates):
+    """Shared by single-symbol series and aligned market panels."""
+    ratio = previous / close.shift(1)
     ratio = ratio.where((ratio - 1).abs() > ADJUST_TOLERANCE, 1.0).fillna(1.0)
     if ignore_dates:
-        ratio[df.index.isin(list(ignore_dates))] = 1.0
+        ratio[close.index.isin(list(ignore_dates))] = 1.0
     # Factor for day t = product of ratios on all later days.
-    factor = ratio[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
+    return ratio[::-1].cumprod()[::-1].shift(-1).fillna(1.0)
+
+
+def market_returns(reference: date) -> tuple[date | None, pd.DataFrame]:
+    """Comparable returns using the same 63/126 bars as the momentum screen."""
+    panel = _load_panel()
+    if panel.empty:
+        return None, pd.DataFrame()
+    sessions = pd.Index(panel["Date"].unique()).sort_values()
+    sessions = sessions[sessions <= pd.Timestamp(reference)][-126:]
+    if len(sessions) < 126 or (reference - sessions[-1].date()).days > 7:
+        return None, pd.DataFrame()
+    end = sessions[-1].date()
+    expected = set(_trading_days(sessions[0].date(), end))
+    if not expected or expected.difference(sessions.date) or _gap_dates.intersection(sessions[1:]):
+        return None, pd.DataFrame()
+
+    window = panel.loc[panel["Date"].between(sessions[0], sessions[-1])]
+    prices = window.pivot(index="Date", columns="symbol", values=["Close", "PrevClose"])
+    close, previous = prices["Close"], prices["PrevClose"]
+    # Missing sessions can turn a price move into a spurious split adjustment.
+    valid = (close > 0).all() & (previous.iloc[1:] > 0).all()
+    close = close.loc[:, valid]
+    factor = _adjustment_factor(close, previous.loc[:, valid], frozenset())
+    adjusted = close * factor
+    returns = pd.DataFrame({"close": close.iloc[-1],
+                            "r3": adjusted.iloc[-1] / adjusted.iloc[-63] - 1,
+                            "r6": adjusted.iloc[-1] / adjusted.iloc[-126] - 1})
+    # Align the prior range to this close, including splits on the quote date.
+    # Exclude the current bar so a breakout cannot raise its own objective.
+    returns["prior_low_20d"] = None
+    if "Low" in window:
+        prior = window.loc[window["Date"].between(sessions[-21], sessions[-2])]
+        lows = prior.pivot(index="Date", columns="symbol", values="Low").reindex(columns=close.columns)
+        lows = lows * factor.iloc[-21:-1]
+        valid_low = ((lows > 0) & (lows <= adjusted.iloc[-21:-1])).all()
+        returns["prior_low_20d"] = lows.min().where(valid_low)
+    return end, returns.replace([float("inf"), -float("inf")], None).dropna(subset=["close", "r3", "r6"])
+
+
+def _back_adjust(df: pd.DataFrame, ignore_dates: frozenset = frozenset()) -> pd.DataFrame:
+    """Scale prices before each split/bonus ex-date so the series is continuous."""
+    factor = _adjustment_factor(df["Close"], df["PrevClose"], ignore_dates)
     out = df.copy()
     for col in ("Open", "High", "Low", "Close"):
         out[col] = out[col] * factor
@@ -227,7 +269,32 @@ def _back_adjust(df: pd.DataFrame, ignore_dates: frozenset = frozenset()) -> pd.
     return out
 
 
-def get_history(symbol: str, period: str = "1y") -> pd.DataFrame:
+def symbol_tape(panel: pd.DataFrame, clean: str, today: date) -> pd.DataFrame:
+    """Join only the verified predecessor's sessions before the ticker switch."""
+    from modules.symbol_utils import NSE_RENAMES
+
+    selected = panel["symbol"] == clean
+    for previous, (current, effective) in NSE_RENAMES.items():
+        if current == clean and today >= date.fromisoformat(effective):
+            switch = pd.Timestamp(effective)
+            selected = ((selected & (panel["Date"] >= switch))
+                        | ((panel["symbol"] == previous) & (panel["Date"] < switch)))
+            break
+    return panel[selected].set_index("Date").sort_index()
+
+
+def valid_traded_bars(rows: pd.DataFrame) -> pd.Series:
+    """Check raw NSE prints before using them as evidence of trading."""
+    bars = rows[["Open", "High", "Low", "Close", "Volume"]]
+    return (
+        (bars > 0).all(axis=1)
+        & (bars < float("inf")).all(axis=1)
+        & (bars["Low"] <= bars[["Open", "Close"]].min(axis=1))
+        & (bars["High"] >= bars[["Open", "Close"]].max(axis=1))
+    )
+
+
+def get_history(symbol: str, period: str = "1y", *, observed_only: bool = False) -> pd.DataFrame:
     """yfinance-shaped daily history for an NSE symbol from the local cache.
 
     Returns an empty frame (caller should fall back) when the symbol is not an
@@ -256,24 +323,32 @@ def get_history(symbol: str, period: str = "1y") -> pd.DataFrame:
     if panel["Date"].min() > start + pd.Timedelta(days=10):
         return pd.DataFrame()  # cache doesn't cover the requested window
 
-    rows = panel[panel["symbol"] == clean].set_index("Date").sort_index()
+    rows = symbol_tape(panel, clean, today)
     if rows.empty:
         return pd.DataFrame()
     # Check the individual equity, since a market-wide fresh cache may contain
     # a suspended stock or one with incomplete trading sessions.
-    if rows.index[-1].date() != last_cached or rows.index[-1].date() > today:
+    last_trade = rows.index[-1].date()
+    if last_trade > today or (observed_only and (today - last_trade).days > 7):
+        return pd.DataFrame()
+    if last_trade != last_cached and not observed_only:
         return pd.DataFrame()
     sessions = pd.Index(panel.loc[panel["Date"] >= start, "Date"].unique()).sort_values()
     expected = [day for day in _trading_days(start.date(), last_cached) if not _missing_marker(day).exists()]
     if expected and len(sessions) < 0.9 * len(expected):
         return pd.DataFrame()
-    if len(sessions) and len(rows.loc[rows.index >= start]) < 0.9 * len(sessions):
+    # Only coverage repair may use a sparse tape. Keep its provenance distinct
+    # so entry rules requiring continuous price history still reject it.
+    observed = rows.loc[rows.index >= start]
+    sparse = (last_trade != last_cached or len(observed) < 0.9 * len(sessions)
+              or (len(sessions) >= 10 and not sessions[-10:].isin(rows.index).all()))
+    if sparse and (not observed_only or len(observed) < 50):
         return pd.DataFrame()
-    if len(sessions) >= 10 and not sessions[-10:].isin(rows.index).all():
+    if sparse and not valid_traded_bars(observed).all():
         return pd.DataFrame()
     adjusted = _back_adjust(rows, _gap_dates)
     out = adjusted.loc[adjusted.index >= start, ["Open", "High", "Low", "Close", "Volume"]]
-    out.attrs["source"] = "nse_bhavcopy"
+    out.attrs["source"] = "nse_bhavcopy_sparse" if sparse else "nse_bhavcopy"
     return out
 
 

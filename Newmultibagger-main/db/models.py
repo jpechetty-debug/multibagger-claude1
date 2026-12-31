@@ -110,6 +110,14 @@ class Multibagger(Base):
     last_price_date = Column(Date)
     price_history_source = Column(String)
     history_bars_1y = Column(Integer)
+    sma_20 = Column(Float)
+    sma_50 = Column(Float)
+    sma_200 = Column(Float)
+    sma_50_change_20d = Column(Float)
+    prior_high_20d = Column(Float)
+    prior_low_5d = Column(Float)
+    volume_ratio_20d = Column(Float)
+    previous_close = Column(Float)
     vol_breakout = Column(Float)
     dist_from_52w_high = Column(Float)
 
@@ -174,6 +182,17 @@ class Multibagger(Base):
 class FundamentalsPIT(Base):
     __tablename__ = "fundamentals_pit"
 
+    screen_version = Column(Integer)
+    rating = Column(String)
+    sales_growth = Column(Float)
+    roe = Column(Float)
+    peg_ratio = Column(Float)
+    data_confidence = Column(Float)
+    data_quality_flags = Column(Text)
+    technical_signal = Column(String)
+    atr = Column(Float)
+    rsi = Column(Float)
+
     symbol = Column(String, primary_key=True)
     as_of_date = Column(Date, primary_key=True, nullable=False)
     price = Column(Float)
@@ -206,6 +225,14 @@ class FundamentalsPIT(Base):
     price_history_source = Column(String)
     avg_volume_10d = Column(Float)
     history_bars_1y = Column(Integer)
+    sma_20 = Column(Float)
+    sma_50 = Column(Float)
+    sma_200 = Column(Float)
+    sma_50_change_20d = Column(Float)
+    prior_high_20d = Column(Float)
+    prior_low_5d = Column(Float)
+    volume_ratio_20d = Column(Float)
+    previous_close = Column(Float)
     vol_breakout = Column(Float)
     dist_from_52w_high = Column(Float)
     ml_rank_score = Column(Float)
@@ -241,6 +268,13 @@ class FundamentalsPIT(Base):
     created_at = Column(DateTime, default=_utc_now)
 
     __table_args__ = (Index("idx_fundamentals_pit_as_of_date", "as_of_date"),)
+
+
+class ShortlistUniverse(Base):
+    __tablename__ = "shortlist_universe"
+
+    capture_day = Column(Date, primary_key=True)
+    sectors_json = Column(Text, nullable=False)
 
 
 class PITSyncOutbox(Base):
